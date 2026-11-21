@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -6,6 +7,21 @@ import 'package:dido_live/dido_retro.dart';
 import 'package:dido_live/main.dart';
 
 void main() {
+  setUpAll(() async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/shared_preferences'),
+          (MethodCall call) async {
+            if (call.method == 'getAll') return <String, Object>{};
+            return null;
+          },
+        );
+    await Supabase.initialize(
+      url: 'https://test.supabase.co',
+      publishableKey: 'test-anon-key',
+    );
+  });
+
   testWidgets('shows the Dido Live sign-in screen', (
     WidgetTester tester,
   ) async {

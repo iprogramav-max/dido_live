@@ -8,11 +8,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'dido_retro.dart';
 import 'super_admin_panel.dart';
+import 'secure_session_storage.dart';
 import 'voice_file.dart';
 
 const _supabaseUrl = 'https://bgmdndjcwkonqrzttvlb.supabase.co';
@@ -29,6 +31,12 @@ Future<void> main() async {
   await Supabase.initialize(
     url: _supabaseUrl,
     publishableKey: _supabaseAnonKey,
+    authOptions: FlutterAuthClientOptions(
+      localStorage: SecureSupabaseLocalStorage(
+        persistSessionKey:
+            'sb-${Uri.parse(_supabaseUrl).host.split('.').first}-auth-token',
+      ),
+    ),
   );
   runApp(const MyApp());
 }
@@ -234,11 +242,13 @@ class WalkieTalkieScreen extends StatefulWidget {
     this.requestMicrophonePermission = _requestMicrophonePermission,
     this.profileName = 'Ana Torres',
     this.isGuest = false,
+    this.biometricUnlockEnabled = false,
   });
 
   final MicrophonePermissionRequest requestMicrophonePermission;
   final String profileName;
   final bool isGuest;
+  final bool biometricUnlockEnabled;
 
   @override
   State<WalkieTalkieScreen> createState() => _WalkieTalkieScreenState();
@@ -247,6 +257,7 @@ class WalkieTalkieScreen extends StatefulWidget {
 class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     with WidgetsBindingObserver {
   late final SupabaseClient _supabase = Supabase.instance.client;
+  final _localAuth = LocalAuthentication();
   static const _walkieChannel = MethodChannel('dido_live/walkie');
   static const _walkieEvents = EventChannel('dido_live/walkie_events');
   final List<RTCIceCandidate> _pendingLocalCandidates = [];
@@ -279,6 +290,10 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   bool _chatEnhancementsAvailable = false;
   bool _voiceNotesAvailable = false;
   bool _isAppAdmin = false;
+  bool _biometricUnlockEnabled = false;
+  bool _biometricLocked = false;
+  bool _biometricAuthenticating = false;
+  Future<void>? _voiceEndToneFuture;
   bool _usageTrackingAvailable = true;
   Timer? _usageTimer;
   Timer? _remoteAudioActivityTimer;
@@ -338,6 +353,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   @override
   void initState() {
     super.initState();
+    _biometricUnlockEnabled = widget.biometricUnlockEnabled;
     WidgetsBinding.instance.addObserver(this);
     unawaited(_initializeWalkieMode());
     unawaited(_initializeApp());
@@ -475,7 +491,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         if (_pttPointer == _remotePttPointer) _stopTransmission();
       } else if (data['type'] == 'remote_disconnect') {
         _remoteVoiceServiceStarted = false;
-        _stopTransmission();
+        _stopTransmission(playEndTone: false);
         _reconnectTimer?.cancel();
         _reconnectTimer = null;
         _callFailed = true;
@@ -1701,9 +1717,13 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       if (voiceDetected) _lastRemoteVoiceAt = now;
       final active =
           _lastRemoteVoiceAt != null &&
-          now.difference(_lastRemoteVoiceAt!) < const Duration(seconds: 1);
+          now.difference(_lastRemoteVoiceAt!) <
+              const Duration(milliseconds: 450);
       if (active != _remoteVoiceActive) {
         _remoteVoiceActive = active;
+        if (!active && _pttSound) {
+          await _playVoiceEndTone();
+        }
         await _syncVoiceAudioFocus(force: true);
       }
     } on PlatformException catch (error) {
@@ -1739,6 +1759,86 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         );
       }
       return false;
+    }
+  }
+
+  Future<void> _playVoiceEndTone() async {
+    if (kIsWeb) return;
+    final pending = _voiceEndToneFuture;
+    if (pending != null) return pending;
+    final tone = _walkieChannel.invokeMethod<bool>('playVoiceEndTone');
+    _voiceEndToneFuture = tone.then<void>((_) {});
+    try {
+      await _voiceEndToneFuture;
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(
+          () => _status =
+              'No se pudo reproducir el tono de fin: ${error.message}',
+        );
+      }
+    } finally {
+      _voiceEndToneFuture = null;
+    }
+  }
+
+  Future<void> _setBiometricUnlock(bool enabled) async {
+    try {
+      final supported = await _localAuth.isDeviceSupported();
+      final biometrics = await _localAuth.getAvailableBiometrics();
+      if (!supported || biometrics.isEmpty) {
+        _photoNotice(
+          'Este dispositivo no tiene huella o biometría configurada.',
+        );
+        return;
+      }
+      final authenticated = await _localAuth.authenticate(
+        localizedReason: enabled
+            ? 'Confirma para activar el desbloqueo biométrico'
+            : 'Confirma para desactivar el desbloqueo biométrico',
+        options: const AuthenticationOptions(
+          biometricOnly: true,
+          stickyAuth: true,
+        ),
+      );
+      if (!authenticated) return;
+      await appSecureStorage.write(
+        key: _AccessScreenState._biometricUnlockKey,
+        value: enabled ? 'true' : 'false',
+      );
+      if (mounted) {
+        setState(() => _biometricUnlockEnabled = enabled);
+      }
+    } catch (error) {
+      _photoNotice('No se pudo cambiar el desbloqueo biométrico: $error');
+    }
+  }
+
+  Future<void> _authenticateOnResume() async {
+    if (!_biometricUnlockEnabled ||
+        !_appInForeground ||
+        _biometricAuthenticating) {
+      return;
+    }
+    _biometricAuthenticating = true;
+    if (mounted) setState(() => _biometricLocked = true);
+    try {
+      final authenticated = await _localAuth.authenticate(
+        localizedReason: 'Desbloquea Dido Live con tu huella',
+        options: const AuthenticationOptions(
+          biometricOnly: true,
+          stickyAuth: true,
+        ),
+      );
+      if (authenticated && mounted) {
+        setState(() => _biometricLocked = false);
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _status = 'No se pudo verificar la huella: $error');
+      }
+    } finally {
+      _biometricAuthenticating = false;
     }
   }
 
@@ -2007,7 +2107,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
 
   void _showError(Object error) {
     if (!mounted) return;
-    _stopTransmission();
+    _stopTransmission(playEndTone: false);
     setState(() {
       _callFailed = true;
       _isConnected = false;
@@ -2075,7 +2175,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         _stopTransmission();
         return;
       }
-      if (!kIsWeb) {
+      if (!kIsWeb && _pttSound) {
         try {
           await _walkieChannel.invokeMethod<bool>('playPttConfirmation');
         } on PlatformException catch (error) {
@@ -2089,7 +2189,6 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
           return;
         }
         if (_pttPointer == null || !mounted) {
-          await _syncVoiceAudioFocus(force: true);
           return;
         }
       }
@@ -2108,17 +2207,28 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     }
   }
 
-  void _stopTransmission() {
+  void _stopTransmission({bool playEndTone = true}) {
     final wasPressed = _pttPointer != null;
     final wasTransmitting = _isTransmitting;
     _pttPointer = null;
     _isTransmitting = false;
     _localAudioTrack?.enabled = false;
-    unawaited(_releaseLocalMicrophoneCapture());
-    unawaited(_syncVoiceAudioFocus());
+    final microphoneRelease = _releaseLocalMicrophoneCapture();
+    if (wasTransmitting && playEndTone && _pttSound && _isConnected) {
+      unawaited(_finishVoiceTurn(microphoneRelease));
+    } else {
+      unawaited(microphoneRelease);
+      unawaited(_syncVoiceAudioFocus());
+    }
     if (mounted && (wasPressed || wasTransmitting)) {
       setState(() => _isTransmitting = false);
     }
+  }
+
+  Future<void> _finishVoiceTurn(Future<void> microphoneRelease) async {
+    await microphoneRelease;
+    await _playVoiceEndTone();
+    await _syncVoiceAudioFocus(force: true);
   }
 
   Future<void> _endVoiceSession({
@@ -2275,6 +2385,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         unawaited(_releaseAudioWhenBackgrounded());
       }
     } else if (!wasInForeground && !_localWalkieMode) {
+      if (_biometricUnlockEnabled) {
+        unawaited(_authenticateOnResume());
+      }
       _startForegroundUsageTracking();
       if (_peerConnection == null &&
           _activeRoomId == null &&
@@ -2340,142 +2453,191 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   Widget build(BuildContext context) {
     const titles = ['Dido Live', 'Chat', 'Mi perfil'];
 
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: _panel,
-        surfaceTintColor: Colors.transparent,
-        toolbarHeight: 64,
-        titleSpacing: 0,
-        centerTitle: true,
-        automaticallyImplyLeading: false,
-        title: _AppWidth(
-          child: Container(
-            height: 64,
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            alignment: Alignment.centerLeft,
-            decoration: const BoxDecoration(
-              border: Border(bottom: BorderSide(color: _line)),
-            ),
-            child: Row(
-              children: [
-                if (_tab == 0) ...[
-                  const _DidoLogo(size: 38),
-                  const SizedBox(width: 12),
-                ],
-                Text(
-                  titles[_tab],
-                  style: const TextStyle(
-                    fontSize: 23,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-      body: SafeArea(
-        top: false,
-        bottom: false,
-        child: _AppWidth(
-          child: IndexedStack(
-            index: _tab,
-            sizing: StackFit.expand,
-            children: [
-              _buildVoice(),
-              Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                    child: _channelSelector(),
-                  ),
-                  Expanded(
-                    child: _ChannelChat(
-                      key: ValueKey(_selected.id),
-                      messages: _messages[_selected.id] ?? const <_Message>[],
-                      voiceRecordingActive: _voiceRecordingActive,
-                      voiceRecordingPath: _voiceRecordingPath,
-                      voiceRecordingDuration: _voiceRecordingDuration,
-                      voiceDestinationName: _voiceDestinationName,
-                      voicePreviewPlaying: _voicePreviewPlaying,
-                      onStartRoomVoice: () =>
-                          unawaited(_beginRoomVoiceRecording()),
-                      onStopVoice: () => unawaited(_stopVoiceRecording()),
-                      onCancelVoice: () => unawaited(_cancelVoiceRecording()),
-                      onRetryVoice: () => unawaited(_retryVoiceRecording()),
-                      onSendVoice: () => unawaited(_sendVoiceRecording()),
-                      onPreviewVoice: () =>
-                          unawaited(_playVoiceRecordingPreview()),
-                      onPrivateVoice: (senderId, senderName) {
-                        final contact = _contacts.cast<_Contact?>().firstWhere(
-                          (item) => item?.id == senderId,
-                          orElse: () => null,
-                        );
-                        if (contact != null) {
-                          unawaited(_beginPrivateVoiceRecording(contact));
-                        } else {
-                          _photoNotice(
-                            'Mantén presionado el avatar desde la lista de participantes.',
-                          );
-                        }
-                      },
-                      onPlayMessageVoice: (message) =>
-                          unawaited(_playVoiceMessage(message)),
-                      onSend: (text, color) =>
-                          unawaited(_sendChatMessage(text, color: color)),
-                      onDelete: (messageId) =>
-                          unawaited(_deleteChatMessage(messageId)),
-                      onPin: (messageId, pin) =>
-                          unawaited(_pinChatMessage(messageId, pin)),
-                    ),
-                  ),
-                ],
-              ),
-              _buildProfile(),
-            ],
-          ),
-        ),
-      ),
-      bottomNavigationBar: _AppWidth(
-        child: Container(
-          decoration: const BoxDecoration(
-            border: Border(top: BorderSide(color: _line)),
-          ),
-          child: NavigationBar(
-            height: 72,
+    return Stack(
+      children: [
+        Scaffold(
+          appBar: AppBar(
             backgroundColor: _panel,
-            indicatorColor: const Color(0xFF253B40),
-            selectedIndex: _tab,
-            onDestinationSelected: (index) {
-              if (_tab == index) return;
-              _stopTransmission();
-              FocusManager.instance.primaryFocus?.unfocus();
-              setState(() => _tab = index);
-              if (index == 0 && kIsWeb) _startConnectionAttempt();
-            },
-            destinations: const [
-              NavigationDestination(
-                icon: Icon(Icons.mic_none_rounded),
-                selectedIcon: Icon(Icons.mic_rounded, color: _turquoise),
-                label: 'Voz',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.chat_bubble_outline_rounded),
-                selectedIcon: Icon(
-                  Icons.chat_bubble_rounded,
-                  color: _turquoise,
+            surfaceTintColor: Colors.transparent,
+            toolbarHeight: 64,
+            titleSpacing: 0,
+            centerTitle: true,
+            automaticallyImplyLeading: false,
+            title: _AppWidth(
+              child: Container(
+                height: 64,
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                alignment: Alignment.centerLeft,
+                decoration: const BoxDecoration(
+                  border: Border(bottom: BorderSide(color: _line)),
                 ),
-                label: 'Chat',
+                child: Row(
+                  children: [
+                    if (_tab == 0) ...[
+                      const _DidoLogo(size: 38),
+                      const SizedBox(width: 12),
+                    ],
+                    Text(
+                      titles[_tab],
+                      style: const TextStyle(
+                        fontSize: 23,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              NavigationDestination(
-                icon: Icon(Icons.person_outline_rounded),
-                selectedIcon: Icon(Icons.person_rounded, color: _turquoise),
-                label: 'Perfil',
+            ),
+          ),
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: _AppWidth(
+              child: IndexedStack(
+                index: _tab,
+                sizing: StackFit.expand,
+                children: [
+                  _buildVoice(),
+                  Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+                        child: _channelSelector(),
+                      ),
+                      Expanded(
+                        child: _ChannelChat(
+                          key: ValueKey(_selected.id),
+                          messages:
+                              _messages[_selected.id] ?? const <_Message>[],
+                          voiceRecordingActive: _voiceRecordingActive,
+                          voiceRecordingPath: _voiceRecordingPath,
+                          voiceRecordingDuration: _voiceRecordingDuration,
+                          voiceDestinationName: _voiceDestinationName,
+                          voicePreviewPlaying: _voicePreviewPlaying,
+                          onStartRoomVoice: () =>
+                              unawaited(_beginRoomVoiceRecording()),
+                          onStopVoice: () => unawaited(_stopVoiceRecording()),
+                          onCancelVoice: () =>
+                              unawaited(_cancelVoiceRecording()),
+                          onRetryVoice: () => unawaited(_retryVoiceRecording()),
+                          onSendVoice: () => unawaited(_sendVoiceRecording()),
+                          onPreviewVoice: () =>
+                              unawaited(_playVoiceRecordingPreview()),
+                          onPrivateVoice: (senderId, senderName) {
+                            final contact = _contacts
+                                .cast<_Contact?>()
+                                .firstWhere(
+                                  (item) => item?.id == senderId,
+                                  orElse: () => null,
+                                );
+                            if (contact != null) {
+                              unawaited(_beginPrivateVoiceRecording(contact));
+                            } else {
+                              _photoNotice(
+                                'Mantén presionado el avatar desde la lista de participantes.',
+                              );
+                            }
+                          },
+                          onPlayMessageVoice: (message) =>
+                              unawaited(_playVoiceMessage(message)),
+                          onSend: (text, color) =>
+                              unawaited(_sendChatMessage(text, color: color)),
+                          onDelete: (messageId) =>
+                              unawaited(_deleteChatMessage(messageId)),
+                          onPin: (messageId, pin) =>
+                              unawaited(_pinChatMessage(messageId, pin)),
+                        ),
+                      ),
+                    ],
+                  ),
+                  _buildProfile(),
+                ],
               ),
-            ],
+            ),
+          ),
+          bottomNavigationBar: _AppWidth(
+            child: Container(
+              decoration: const BoxDecoration(
+                border: Border(top: BorderSide(color: _line)),
+              ),
+              child: NavigationBar(
+                height: 72,
+                backgroundColor: _panel,
+                indicatorColor: const Color(0xFF253B40),
+                selectedIndex: _tab,
+                onDestinationSelected: (index) {
+                  if (_tab == index) return;
+                  _stopTransmission();
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  setState(() => _tab = index);
+                  if (index == 0 && kIsWeb) _startConnectionAttempt();
+                },
+                destinations: const [
+                  NavigationDestination(
+                    icon: Icon(Icons.mic_none_rounded),
+                    selectedIcon: Icon(Icons.mic_rounded, color: _turquoise),
+                    label: 'Voz',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.chat_bubble_outline_rounded),
+                    selectedIcon: Icon(
+                      Icons.chat_bubble_rounded,
+                      color: _turquoise,
+                    ),
+                    label: 'Chat',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.person_outline_rounded),
+                    selectedIcon: Icon(Icons.person_rounded, color: _turquoise),
+                    label: 'Perfil',
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
-      ),
+        if (_biometricLocked)
+          Positioned.fill(
+            child: ColoredBox(
+              color: _background,
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(28),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.fingerprint_rounded,
+                        color: _turquoise,
+                        size: 64,
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'Dido Live bloqueado',
+                        style: _screenHeading,
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Verifica tu identidad para continuar. La conexión de voz permanece activa.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: _muted),
+                      ),
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: _biometricAuthenticating
+                            ? null
+                            : _authenticateOnResume,
+                        icon: const Icon(Icons.fingerprint_rounded),
+                        label: const Text('Desbloquear con huella'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -3058,6 +3220,19 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
           value: _pttSound,
           onChanged: (value) => setState(() => _pttSound = value),
         ),
+        if (!kIsWeb) ...[
+          const Divider(height: 1),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.fingerprint_rounded),
+            title: const Text('Desbloquear con huella'),
+            subtitle: const Text(
+              'Solicita verificación biométrica al abrir o volver a Dido Live.',
+            ),
+            value: _biometricUnlockEnabled,
+            onChanged: _setBiometricUnlock,
+          ),
+        ],
         const Divider(height: 1),
         if (_isAppAdmin) ...[
           SuperAdminPanel(client: _supabase, key: ValueKey(_userId)),
@@ -3706,19 +3881,128 @@ class _AccessScreen extends StatefulWidget {
 }
 
 class _AccessScreenState extends State<_AccessScreen> {
+  static const _biometricUnlockKey = 'biometric_unlock_enabled';
   final _form = GlobalKey<FormState>();
   final _email = TextEditingController();
   final _password = TextEditingController();
+  final _localAuth = LocalAuthentication();
+  StreamSubscription<AuthState>? _authSubscription;
   bool _hidePassword = true;
   bool _openingRoom = false;
+  bool _credentialEntryInProgress = false;
+  bool _sessionNavigationStarted = false;
+  bool _restoreNeedsBiometric = false;
+  bool _biometricPromptActive = false;
   String? _accessMessage;
   bool _accessMessageIsError = false;
 
   @override
+  void initState() {
+    super.initState();
+    _authSubscription = Supabase.instance.client.auth.onAuthStateChange.listen((
+      state,
+    ) {
+      final user = state.session?.user;
+      if (user != null &&
+          !_credentialEntryInProgress &&
+          !_sessionNavigationStarted) {
+        unawaited(_restoreSession(user));
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final user = Supabase.instance.client.auth.currentUser;
+      if (user != null && !_credentialEntryInProgress) {
+        unawaited(_restoreSession(user));
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    unawaited(_authSubscription?.cancel());
     _email.dispose();
     _password.dispose();
     super.dispose();
+  }
+
+  Future<void> _restoreSession(User user) async {
+    if (_credentialEntryInProgress ||
+        _sessionNavigationStarted ||
+        _biometricPromptActive) {
+      return;
+    }
+    _biometricPromptActive = true;
+    var biometricEnabled = false;
+    try {
+      if (!kIsWeb) {
+        biometricEnabled =
+            await appSecureStorage.read(key: _biometricUnlockKey) == 'true';
+      }
+      await Supabase.instance.client.auth.getUser();
+      if (biometricEnabled) {
+        setState(() {
+          _restoreNeedsBiometric = true;
+          _accessMessage = 'Confirma tu identidad para abrir Dido Live.';
+        });
+        final authenticated = await _localAuth.authenticate(
+          localizedReason: 'Desbloquea Dido Live con tu huella',
+          options: const AuthenticationOptions(
+            biometricOnly: true,
+            stickyAuth: true,
+          ),
+        );
+        if (!authenticated) {
+          _setAccessMessage('La verificación biométrica fue cancelada.');
+          return;
+        }
+      }
+      _restoreNeedsBiometric = false;
+      await _openUser(user, biometricUnlockEnabled: biometricEnabled);
+    } on AuthException catch (error) {
+      final invalidSession =
+          error.statusCode == '401' ||
+          error.statusCode == '403' ||
+          error.code == 'session_not_found';
+      if (invalidSession) {
+        await Supabase.instance.client.auth.signOut();
+      } else {
+        _setAccessMessage(accessErrorMessage(error), isError: true);
+      }
+    } catch (error) {
+      _setAccessMessage(accessErrorMessage(error), isError: true);
+    } finally {
+      _biometricPromptActive = false;
+    }
+  }
+
+  Future<void> _retryBiometricUnlock() async {
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user != null) await _restoreSession(user);
+  }
+
+  Future<void> _openUser(
+    User user, {
+    required bool biometricUnlockEnabled,
+  }) async {
+    if (_sessionNavigationStarted || !mounted) return;
+    _sessionNavigationStarted = true;
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => WalkieTalkieScreen(
+            profileName:
+                user.userMetadata?['display_name'] as String? ??
+                (user.isAnonymous
+                    ? 'Invitado'
+                    : user.email?.split('@').first ?? 'Usuario'),
+            isGuest: user.isAnonymous,
+            biometricUnlockEnabled: biometricUnlockEnabled,
+          ),
+        ),
+      );
+    } finally {
+      _sessionNavigationStarted = false;
+    }
   }
 
   Future<void> _enter({
@@ -3727,6 +4011,7 @@ class _AccessScreenState extends State<_AccessScreen> {
   }) async {
     if (_openingRoom) return;
     if (!asGuest && !_form.currentState!.validate()) return;
+    _credentialEntryInProgress = true;
     setState(() {
       _openingRoom = true;
       _accessMessage = 'Conectando con Supabase…';
@@ -3764,24 +4049,16 @@ class _AccessScreenState extends State<_AccessScreen> {
       }
 
       final user = auth.currentUser!;
-      if (!mounted) return;
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (context) => WalkieTalkieScreen(
-            profileName:
-                user.userMetadata?['display_name'] as String? ??
-                (user.isAnonymous
-                    ? 'Invitado'
-                    : user.email?.split('@').first ?? 'Usuario'),
-            isGuest: user.isAnonymous,
-          ),
-        ),
-      );
+      final biometricUnlockEnabled =
+          !kIsWeb &&
+          await appSecureStorage.read(key: _biometricUnlockKey) == 'true';
+      await _openUser(user, biometricUnlockEnabled: biometricUnlockEnabled);
     } on AuthException catch (error) {
       _setAccessMessage(accessErrorMessage(error), isError: true);
     } catch (error) {
       _setAccessMessage(accessErrorMessage(error), isError: true);
     } finally {
+      _credentialEntryInProgress = false;
       if (mounted) {
         setState(() {
           _openingRoom = false;
@@ -3828,6 +4105,17 @@ class _AccessScreenState extends State<_AccessScreen> {
                       ),
                     ),
                     const SizedBox(height: 38),
+                    if (_restoreNeedsBiometric)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 18),
+                        child: FilledButton.icon(
+                          onPressed: _openingRoom
+                              ? null
+                              : _retryBiometricUnlock,
+                          icon: const Icon(Icons.fingerprint_rounded),
+                          label: const Text('Desbloquear con huella'),
+                        ),
+                      ),
                     TextFormField(
                       controller: _email,
                       keyboardType: TextInputType.emailAddress,

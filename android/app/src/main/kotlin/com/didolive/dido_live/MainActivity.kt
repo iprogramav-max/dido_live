@@ -25,11 +25,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -40,7 +41,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
+    companion object {
+        private const val CHANNEL = "dido_live/walkie"
+        private const val EVENTS = "dido_live/walkie_events"
+        private const val BUSY_CHANNEL = "dido_live_busy"
+        private const val TAG = "DidoAudio"
+        private const val SAMPLE_RATE = 16000
+        private const val MAX_RECORD_MS = 30000L
+        private const val CALIBRATION_RECORD_MS = 2500L
+        private const val VOLUME_PTT_HOLD_MS = 2500L
+    }
+
     private open class AudioRouteException(
         message: String,
         val actualRoute: Map<String, Any>? = null,
@@ -50,16 +62,6 @@ class MainActivity : FlutterActivity() {
         message: String,
         actualRoute: Map<String, Any>? = null,
     ) : AudioRouteException(message, actualRoute)
-
-    companion object {
-        private const val CHANNEL = "dido_live/walkie"
-        private const val EVENTS = "dido_live/walkie_events"
-        private const val BUSY_CHANNEL = "dido_live_busy"
-        private const val SAMPLE_RATE = 16000
-        private const val MAX_RECORD_MS = 30000L
-        private const val CALIBRATION_RECORD_MS = 2500L
-        private const val VOLUME_PTT_HOLD_MS = 2500L
-    }
 
     private lateinit var audioManager: AudioManager
     private lateinit var audioRoutingHandler: Handler
@@ -84,6 +86,12 @@ class MainActivity : FlutterActivity() {
     @Volatile private var remoteVoiceActive = false
     private var voiceAudioFocusRequest: AudioFocusRequest? = null
     private val legacyVoiceFocusListener = AudioManager.OnAudioFocusChangeListener { }
+    private var voiceAudioActive = false
+    private var previousAudioMode: Int? = null
+    private var previousSpeakerphoneOn: Boolean? = null
+    private var previousCommunicationDeviceId: Int? = null
+    private var voiceCommunicationDeviceId: Int? = null
+    private var voiceSpeakerphoneOn: Boolean? = null
     private val volumePttKeyState = VolumePttKeyState(VOLUME_PTT_HOLD_MS)
     private var pendingVolumeKeyDown: KeyEvent? = null
     private var voiceRecorder: MediaRecorder? = null
@@ -279,6 +287,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "playPttConfirmation" -> playPttConfirmation(result)
+                    "playVoiceEndTone" -> playVoiceEndTone(result)
                     "startVoiceRecording" -> startVoiceRecording(result)
                     "stopVoiceRecording" -> stopVoiceRecording(result)
                     "cancelVoiceRecording" -> {
@@ -423,6 +432,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun setVoiceAudioActive(active: Boolean) {
+        if (voiceAudioActive == active) return
         if (active) {
             val attributes = android.media.AudioAttributes.Builder()
                 .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -435,6 +445,7 @@ class MainActivity : FlutterActivity() {
                     .setAcceptsDelayedFocusGain(false)
                     .build()
                 val result = audioManager.requestAudioFocus(request)
+                Log.i(TAG, "focus request result=$result policy=transient_may_duck")
                 if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                     throw IllegalStateException("Android no concedió el foco de audio.")
                 }
@@ -446,11 +457,27 @@ class MainActivity : FlutterActivity() {
                     AudioManager.STREAM_VOICE_CALL,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
                 )
+                Log.i(TAG, "focus request result=$result policy=transient_may_duck")
                 if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                     throw IllegalStateException("Android no concedió el foco de audio.")
                 }
             }
+            previousAudioMode = audioManager.mode
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                previousCommunicationDeviceId = audioManager.communicationDevice?.id
+            } else {
+                @Suppress("DEPRECATION")
+                run { previousSpeakerphoneOn = audioManager.isSpeakerphoneOn }
+            }
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                voiceCommunicationDeviceId = audioManager.communicationDevice?.id
+            } else {
+                @Suppress("DEPRECATION")
+                run { voiceSpeakerphoneOn = audioManager.isSpeakerphoneOn }
+            }
+            voiceAudioActive = true
+            logVoiceAudioRoute("active")
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -461,10 +488,48 @@ class MainActivity : FlutterActivity() {
             audioManager.abandonAudioFocus(legacyVoiceFocusListener)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            audioManager.clearCommunicationDevice()
+            if (audioManager.communicationDevice?.id == voiceCommunicationDeviceId) {
+                val previousDeviceId = previousCommunicationDeviceId
+                val previousDevice = previousDeviceId?.let { id ->
+                    audioManager.availableCommunicationDevices.firstOrNull { it.id == id }
+                }
+                if (previousDevice != null) {
+                    if (!audioManager.setCommunicationDevice(previousDevice)) {
+                        audioManager.clearCommunicationDevice()
+                    }
+                } else {
+                    audioManager.clearCommunicationDevice()
+                }
+            }
+            previousCommunicationDeviceId = null
+            voiceCommunicationDeviceId = null
+        } else {
+            @Suppress("DEPRECATION")
+            if (audioManager.isSpeakerphoneOn == voiceSpeakerphoneOn) {
+                previousSpeakerphoneOn?.let { speakerphoneOn ->
+                    audioManager.isSpeakerphoneOn = speakerphoneOn
+                }
+            }
+            previousSpeakerphoneOn = null
+            voiceSpeakerphoneOn = null
         }
-        audioManager.mode = AudioManager.MODE_NORMAL
-        audioManager.isSpeakerphoneOn = false
+        previousAudioMode?.let { audioManager.mode = it }
+        previousAudioMode = null
+        voiceAudioActive = false
+        logVoiceAudioRoute("released")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun logVoiceAudioRoute(state: String) {
+        val route = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.communicationDevice?.let {
+                "${it.productName} (type=${it.type}, id=${it.id})"
+            } ?: "system default"
+        } else {
+            @Suppress("DEPRECATION")
+            if (audioManager.isSpeakerphoneOn) "speakerphone" else "system default"
+        }
+        Log.i(TAG, "voice=$state mode=${audioManager.mode} route=$route")
     }
 
     @Suppress("DEPRECATION")
@@ -604,7 +669,7 @@ class MainActivity : FlutterActivity() {
 
     private fun playPttConfirmation(result: MethodChannel.Result) {
         val tone = try {
-            ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+            ToneGenerator(AudioManager.STREAM_VOICE_CALL, 65)
         } catch (error: RuntimeException) {
             result.error("PTT_TONE_FAILED", "No se pudo preparar el tono local: ${error.message}", null)
             return
@@ -617,6 +682,28 @@ class MainActivity : FlutterActivity() {
                 result.success(true)
             },
             140,
+        )
+    }
+
+    private fun playVoiceEndTone(result: MethodChannel.Result) {
+        val tone = try {
+            ToneGenerator(AudioManager.STREAM_VOICE_CALL, 65)
+        } catch (error: RuntimeException) {
+            result.error(
+                "PTT_END_TONE_FAILED",
+                "No se pudo preparar el tono de fin: ${error.message}",
+                null,
+            )
+            return
+        }
+        tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 110)
+        handler.postDelayed(
+            {
+                tone.stopTone()
+                tone.release()
+                result.success(true)
+            },
+            130,
         )
     }
 
