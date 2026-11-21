@@ -13,6 +13,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'dido_retro.dart';
 import 'super_admin_panel.dart';
+import 'voice_file.dart';
 
 const _supabaseUrl = 'https://bgmdndjcwkonqrzttvlb.supabase.co';
 const _supabaseAnonKey =
@@ -20,6 +21,8 @@ const _supabaseAnonKey =
 const _legacyGeneralConversationId = 'general';
 const _freshGeneralConversationId = 'general-v2';
 const _profilePhotosBucket = 'profile-photos';
+const _voiceNotesBucket = 'voice-notes';
+const _remotePttPointer = -2;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -125,6 +128,11 @@ String accessErrorMessage(Object error) {
     return 'Supabase rechazó el acceso: ${error.message}';
   }
   return 'No se pudo completar el acceso. Revisa los datos e inténtalo de nuevo. Detalle: $error';
+}
+
+bool _isRetryableVoiceError(Object error) {
+  return accessErrorMessage(error)
+      .startsWith('No se pudo conectar con Supabase.');
 }
 
 class VoiceBusyGrouping {
@@ -248,11 +256,14 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
 
   MediaStream? _localStream;
   MediaStreamTrack? _localAudioTrack;
+  RTCRtpSender? _localAudioSender;
+  Future<void> _microphoneRelease = Future<void>.value();
   RTCPeerConnection? _peerConnection;
   RealtimeChannel? _channel;
   String? _role;
   String _status = 'Solicitando permiso de micrófono...';
   bool _isRequestingPermission = false;
+  bool _isRequestingFloor = false;
   bool _isTransmitting = false;
   bool _roomIsPublished = false;
   bool _remoteDescriptionIsSet = false;
@@ -261,12 +272,22 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   bool _appInForeground = true;
   bool _callFailed = false;
   bool _isConnected = false;
+  bool _remoteVoiceServiceStarted = false;
+  bool _nativeVoiceAudioActive = false;
+  bool _remoteVoiceActive = false;
   bool _freshGeneralAvailable = false;
   bool _chatEnhancementsAvailable = false;
+  bool _voiceNotesAvailable = false;
   bool _isAppAdmin = false;
   bool _usageTrackingAvailable = true;
   Timer? _usageTimer;
+  Timer? _remoteAudioActivityTimer;
+  Timer? _reconnectTimer;
+  Timer? _disconnectGraceTimer;
   DateTime? _foregroundStartedAt;
+  DateTime? _lastRemoteVoiceAt;
+  int _reconnectAttempt = 0;
+  bool _pollingRemoteAudio = false;
   Future<void>? _connectionAttempt;
   String? _activeRoomId;
   String? _profilePhotoPath;
@@ -294,6 +315,12 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   final _busyGrouping = VoiceBusyGrouping();
   int _conversationSwitch = 0;
   final Set<String> _messageIds = {};
+  bool _voiceRecordingActive = false;
+  bool _voicePreviewPlaying = false;
+  String? _voiceDestinationId;
+  String _voiceDestinationName = '';
+  String? _voiceRecordingPath;
+  int _voiceRecordingDuration = 0;
   int _tab = kIsWeb ? 1 : 0;
   late String _profileName = widget.profileName;
   bool _notifications = true;
@@ -408,6 +435,19 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       }
       rethrow;
     }
+    try {
+      await _supabase
+          .from('chat_messages')
+          .select('voice_path,voice_duration_seconds')
+          .limit(1);
+      _voiceNotesAvailable = true;
+    } on PostgrestException catch (error) {
+      if (error.code == '42703' || error.code == 'PGRST204') {
+        _voiceNotesAvailable = false;
+        return;
+      }
+      rethrow;
+    }
   }
 
   Future<void> _initializeWalkieMode() async {
@@ -427,7 +467,21 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     ) {
       if (!mounted || event is! Map) return;
       final data = Map<String, dynamic>.from(event);
-      if (data['type'] == 'disconnected') {
+      if (data['type'] == 'voice_note_playback_done') {
+        setState(() => _voicePreviewPlaying = false);
+      } else if (data['type'] == 'remote_ptt_down') {
+        _beginRemotePtt();
+      } else if (data['type'] == 'remote_ptt_up') {
+        if (_pttPointer == _remotePttPointer) _stopTransmission();
+      } else if (data['type'] == 'remote_disconnect') {
+        _remoteVoiceServiceStarted = false;
+        _stopTransmission();
+        _reconnectTimer?.cancel();
+        _reconnectTimer = null;
+        _callFailed = true;
+        unawaited(_endVoiceSession(updateStatus: false));
+        setState(() => _status = 'Desconectado desde la notificación.');
+      } else if (data['type'] == 'disconnected') {
         unawaited(
           _exitLocalWalkieMode(
             notice:
@@ -439,8 +493,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         unawaited(_refreshLocalWalkieProbe());
       } else if (data['type'] == 'calibration_recording') {
         setState(() {
-          _localWalkieStatus =
-              'Di una frase. Se liberará el micrófono antes de reproducir por Bluetooth.';
+          _localWalkieStatus = 'Di una frase. Se liberará el micrófono antes de reproducir por Bluetooth.';
           _localWalkieRouteDiagnostic =
               'Entrada efectiva: ${_formatBluetoothRoute(data['effectiveInput'])}\n'
               'Salida solicitada: ${_formatBluetoothRoute(data['requestedOutput'])}\n'
@@ -864,8 +917,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       });
       if (mounted) {
         setState(() {
-          _localWalkieStatus =
-              'Grabando desde el micrófono Bluetooth; después se libera antes de reproducir por la misma salida.';
+          _localWalkieStatus = 'Grabando desde el micrófono Bluetooth; después se libera antes de reproducir por la misma salida.';
         });
       }
     } on PlatformException catch (error) {
@@ -895,6 +947,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     final stream = _localStream;
     _localStream = null;
     _localAudioTrack = null;
+    _localAudioSender = null;
     if (stream != null) await stream.dispose();
   }
 
@@ -925,8 +978,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         _pendingCalibrationOutputId = null;
         if (outcome == 'isolated') {
           _calibratedOutputSides.add('$outputId:$side');
-          _calibrationOutcomes[side] =
-              side == 'L' ? 'Solo izquierdo' : 'Solo derecho';
+          _calibrationOutcomes[side] = side == 'L'
+              ? 'Solo izquierdo'
+              : 'Solo derecho';
           _localWalkieStatus =
               'Prueba $side confirmada: se oyó solo en ese auricular.';
         } else if (outcome == 'shared') {
@@ -938,8 +992,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
           _localWalkieStatus = 'Salida compartida: el audio se oyó en ambos auriculares. El envío a un solo lado queda desactivado.';
         } else if (outcome == 'wrong_channel') {
           _calibratedOutputSides.remove('$outputId:$side');
-          _calibrationOutcomes[side] =
-              side == 'L' ? 'Solo derecho' : 'Solo izquierdo';
+          _calibrationOutcomes[side] = side == 'L'
+              ? 'Solo derecho'
+              : 'Solo izquierdo';
           _localWalkieStatus =
               'Canal incorrecto. Repite la prueba; el envío sigue desactivado.';
         } else {
@@ -1244,8 +1299,12 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         .from('chat_messages')
         .select(
           _chatEnhancementsAvailable
-              ? 'id, conversation_id, sender_id, body, created_at, text_color, pinned_at'
-              : 'id, conversation_id, sender_id, body, created_at',
+              ? (_voiceNotesAvailable
+                    ? 'id, conversation_id, sender_id, body, created_at, text_color, pinned_at, voice_path, voice_duration_seconds'
+                    : 'id, conversation_id, sender_id, body, created_at, text_color, pinned_at')
+              : (_voiceNotesAvailable
+                    ? 'id, conversation_id, sender_id, body, created_at, voice_path, voice_duration_seconds'
+                    : 'id, conversation_id, sender_id, body, created_at'),
         )
         .eq('conversation_id', conversationId)
         .order('created_at');
@@ -1288,6 +1347,8 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
           (senderId == _userId ? _profileName : contact?.name ?? 'Usuario'),
       text: row['body'] as String,
       time: TimeOfDay.fromDateTime(createdAt).format(context),
+      voicePath: row['voice_path'] as String?,
+      voiceDurationSeconds: (row['voice_duration_seconds'] as num?)?.toInt(),
       avatarBytes:
           contact?.avatarBytes ??
           _privatePhotoCache[data['avatar_url'] as String?],
@@ -1323,17 +1384,30 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       row['conversation_id'] as String;
 
   void _startConnectionAttempt() {
-    if (_isInitializing || _callFailed || !_appInForeground || _localWalkieMode) {
+    if (_isInitializing ||
+        _callFailed ||
+        (!_appInForeground && !_remoteVoiceServiceStarted) ||
+        _localWalkieMode ||
+        _peerConnection != null ||
+        _activeRoomId != null) {
       return;
     }
-    _connectionAttempt = _requestPermissionAndConnect();
+    final attempt = _requestPermissionAndConnect();
+    _connectionAttempt = attempt;
+    unawaited(
+      attempt.whenComplete(() {
+        if (identical(_connectionAttempt, attempt)) _connectionAttempt = null;
+      }),
+    );
   }
 
   Future<void> _requestPermissionAndConnect() async {
     if (_isRequestingPermission ||
         _isInitializing ||
         _callFailed ||
-        !_appInForeground ||
+        (!_appInForeground && !_remoteVoiceServiceStarted) ||
+        _peerConnection != null ||
+        _activeRoomId != null ||
         _localWalkieMode) {
       return;
     }
@@ -1342,7 +1416,11 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
 
     try {
       final permission = await widget.requestMicrophonePermission();
-      if (!mounted || !_appInForeground || _localWalkieMode) return;
+      if (!mounted ||
+          (!_appInForeground && !_remoteVoiceServiceStarted) ||
+          _localWalkieMode) {
+        return;
+      }
       if (!permission.isGranted) {
         setState(() {
           _isTransmitting = false;
@@ -1353,11 +1431,44 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         return;
       }
 
+      if (!kIsWeb && !_remoteVoiceServiceStarted) {
+        final notificationPermission = await Permission.notification.request();
+        if (!notificationPermission.isGranted) {
+          setState(() {
+            _status = 'Se necesita permiso de notificaciones para mantener el PTT en segundo plano.';
+          });
+          return;
+        }
+        await Permission.bluetoothConnect.request();
+        await _walkieChannel.invokeMethod<void>('startRemoteVoice');
+        _remoteVoiceServiceStarted = true;
+      }
       await _endPendingVoiceRooms();
       setState(() => _status = 'Conectando a ${_selected.name}...');
       await _connectToConversation();
     } catch (error) {
-      _showError(error);
+      if (_isRetryableVoiceError(error) && _remoteVoiceServiceStarted) {
+        _stopTransmission();
+        _callFailed = false;
+        if (mounted) {
+          setState(
+            () => _status = 'Red interrumpida. Reintentando conexión...',
+          );
+        }
+        try {
+          await _endVoiceSession(
+            updateStatus: false,
+            preserveBackgroundService: true,
+          );
+        } catch (cleanupError) {
+          if (mounted) {
+            setState(() => _status = 'Reintento pendiente: $cleanupError');
+          }
+        }
+        _scheduleVoiceReconnect();
+      } else {
+        _showError(error);
+      }
     } finally {
       _isRequestingPermission = false;
       _isInitializing = false;
@@ -1365,11 +1476,19 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   }
 
   Future<void> _connectToConversation() async {
+    if (!kIsWeb) {
+      await Helper.setAndroidAudioConfiguration(
+        AndroidAudioConfiguration(
+          manageAudioFocus: false,
+          androidAudioMode: AndroidAudioMode.normal,
+        ),
+      );
+    }
     _localStream ??= await navigator.mediaDevices.getUserMedia({
       'audio': true,
       'video': false,
     });
-    if (!_appInForeground || _localWalkieMode) {
+    if (_localWalkieMode) {
       final stream = _localStream;
       _localStream = null;
       _localAudioTrack = null;
@@ -1380,10 +1499,12 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     if (audioTracks.isEmpty) {
       throw StateError('No se pudo obtener una pista de audio del micrófono.');
     }
-    _localAudioTrack = audioTracks.first..enabled = _pttPointer != null;
+    _localAudioTrack = audioTracks.first..enabled = false;
 
     await _createPeerConnection();
-    if (!_appInForeground || _localWalkieMode) {
+    await _releaseLocalMicrophoneCapture();
+    await _syncVoiceAudioFocus();
+    if (_localWalkieMode) {
       await _endVoiceSession(updateStatus: false);
       return;
     }
@@ -1406,7 +1527,7 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     _role = role as String;
     _activeRoomId = room['id'] as String;
     _roomIsPublished = true;
-    if (!_appInForeground || _localWalkieMode) {
+    if (_localWalkieMode) {
       await _endVoiceSession(updateStatus: false);
       return;
     }
@@ -1470,9 +1591,15 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       ],
     });
     _peerConnection = connection;
-    await connection.addTrack(_localAudioTrack!, _localStream!);
+    _localAudioSender = await connection.addTrack(
+      _localAudioTrack!,
+      _localStream!,
+    );
     connection.onTrack = (event) {
-      if (event.track.kind == 'audio') event.track.enabled = true;
+      if (event.track.kind == 'audio') {
+        event.track.enabled = true;
+        _startRemoteAudioActivityMonitor(connection);
+      }
     };
     connection.onIceCandidate = (candidate) {
       unawaited(_runSafely(() => _handleLocalCandidate(connection, candidate)));
@@ -1482,30 +1609,205 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       final connectionState = state.toString().split('.').last;
       if (connectionState == 'RTCPeerConnectionStateConnected' ||
           connectionState == 'connected') {
+        _disconnectGraceTimer?.cancel();
+        _disconnectGraceTimer = null;
+        _reconnectTimer?.cancel();
+        _reconnectTimer = null;
+        _reconnectAttempt = 0;
         setState(() {
           _isConnected = true;
           _status = 'Conectado · ${_selected.name}';
         });
+        if (_pttPointer != null && !_isTransmitting) {
+          unawaited(_startTransmission());
+        }
       } else if (connectionState == 'RTCPeerConnectionStateFailed' ||
           connectionState == 'failed') {
-        _stopTransmission();
-        setState(() {
-          _callFailed = true;
-          _isConnected = false;
-          _status = 'Falló la conexión WebRTC. El micrófono se liberó.';
-        });
-        unawaited(_endVoiceSession(updateStatus: false));
+        unawaited(_handleVoiceNetworkLoss(connection));
       } else if (connectionState == 'RTCPeerConnectionStateDisconnected' ||
           connectionState == 'disconnected') {
-        _stopTransmission();
-        setState(() {
-          _callFailed = true;
-          _isConnected = false;
-          _status = 'Conexión perdida. Micrófono liberado; puedes reintentar.';
+        _disconnectGraceTimer?.cancel();
+        _disconnectGraceTimer = Timer(const Duration(seconds: 5), () {
+          if (identical(connection, _peerConnection)) {
+            unawaited(_handleVoiceNetworkLoss(connection));
+          }
         });
-        unawaited(_endVoiceSession(updateStatus: false));
       }
     };
+  }
+
+  Future<void> _handleVoiceNetworkLoss(RTCPeerConnection connection) async {
+    if (!identical(connection, _peerConnection)) return;
+    _disconnectGraceTimer?.cancel();
+    _disconnectGraceTimer = null;
+    _stopTransmission();
+    if (mounted) {
+      setState(() {
+        _callFailed = false;
+        _isConnected = false;
+        _status = 'Conexión perdida. Reconectando automáticamente...';
+      });
+    }
+    try {
+      await _endVoiceSession(
+        updateStatus: false,
+        preserveBackgroundService: true,
+      );
+    } catch (error) {
+      if (mounted) setState(() => _status = 'Reintento pendiente: $error');
+    }
+    _scheduleVoiceReconnect();
+  }
+
+  void _scheduleVoiceReconnect() {
+    if (!mounted ||
+        _callFailed ||
+        _localWalkieMode ||
+        _reconnectTimer != null) {
+      return;
+    }
+    if (!_appInForeground && !_remoteVoiceServiceStarted) return;
+    const delays = [1, 2, 4, 8, 16, 30];
+    final seconds = delays[_reconnectAttempt.clamp(0, delays.length - 1)];
+    _reconnectAttempt++;
+    _reconnectTimer = Timer(Duration(seconds: seconds), () {
+      _reconnectTimer = null;
+      _connectionAttempt = null;
+      _startConnectionAttempt();
+    });
+  }
+
+  void _startRemoteAudioActivityMonitor(RTCPeerConnection connection) {
+    _remoteAudioActivityTimer?.cancel();
+    _lastRemoteVoiceAt = null;
+    _remoteAudioActivityTimer = Timer.periodic(
+      const Duration(milliseconds: 300),
+      (_) => unawaited(_pollRemoteAudioActivity(connection)),
+    );
+  }
+
+  Future<void> _pollRemoteAudioActivity(RTCPeerConnection connection) async {
+    if (_pollingRemoteAudio || !identical(connection, _peerConnection)) return;
+    _pollingRemoteAudio = true;
+    try {
+      final reports = await connection.getStats();
+      final voiceDetected = reports.any((report) {
+        if (report.type != 'inbound-rtp') return false;
+        final mediaType = report.values['kind'] ?? report.values['mediaType'];
+        final level = report.values['audioLevel'];
+        return mediaType == 'audio' && level is num && level > 0.02;
+      });
+      final now = DateTime.now();
+      if (voiceDetected) _lastRemoteVoiceAt = now;
+      final active =
+          _lastRemoteVoiceAt != null &&
+          now.difference(_lastRemoteVoiceAt!) < const Duration(seconds: 1);
+      if (active != _remoteVoiceActive) {
+        _remoteVoiceActive = active;
+        await _syncVoiceAudioFocus(force: true);
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(
+          () =>
+              _status = 'No se pudo medir el audio entrante: ${error.message}',
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _status = 'No se pudo medir el audio entrante: $error');
+      }
+    } finally {
+      _pollingRemoteAudio = false;
+    }
+  }
+
+  Future<bool> _syncVoiceAudioFocus({bool force = false}) async {
+    final active = _isTransmitting || _remoteVoiceActive;
+    if (kIsWeb || (!force && active == _nativeVoiceAudioActive)) return true;
+    try {
+      await _walkieChannel.invokeMethod<void>('setVoiceAudioActive', {
+        'active': active,
+      });
+      _nativeVoiceAudioActive = active;
+      return true;
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(
+          () => _status =
+              'No se pudo ajustar el audio del dispositivo: ${error.message}',
+        );
+      }
+      return false;
+    }
+  }
+
+  Future<bool> _attachMicrophoneForPtt() async {
+    final sender = _localAudioSender;
+    if (sender == null) {
+      throw StateError('La conexión de audio no tiene un emisor local.');
+    }
+    await _microphoneRelease;
+    final stream = await navigator.mediaDevices.getUserMedia({
+      'audio': true,
+      'video': false,
+    });
+    final tracks = stream.getAudioTracks();
+    if (tracks.isEmpty) {
+      await stream.dispose();
+      throw StateError('No se pudo iniciar el micrófono para transmitir.');
+    }
+    final track = tracks.first..enabled = false;
+    if (_pttPointer == null || !mounted) {
+      await track.stop();
+      await stream.dispose();
+      return false;
+    }
+    try {
+      await sender.replaceTrack(track);
+      if (_pttPointer == null || !mounted) {
+        await sender.replaceTrack(null);
+        await track.stop();
+        await stream.dispose();
+        return false;
+      }
+      _localStream = stream;
+      _localAudioTrack = track..enabled = true;
+      return true;
+    } catch (_) {
+      await track.stop();
+      await stream.dispose();
+      rethrow;
+    }
+  }
+
+  Future<void> _releaseLocalMicrophoneCapture() {
+    final sender = _localAudioSender;
+    final track = _localAudioTrack;
+    final stream = _localStream;
+    _localAudioTrack = null;
+    _localStream = null;
+    if (track != null) track.enabled = false;
+    final release = _microphoneRelease.then((_) async {
+      try {
+        if (sender != null && track != null) await sender.replaceTrack(null);
+      } on PlatformException catch (error) {
+        if (mounted) {
+          setState(
+            () => _status =
+                'Se liberó el micrófono, pero WebRTC rechazó el cierre del emisor: ${error.message}',
+          );
+        }
+      } finally {
+        try {
+          if (track != null) await track.stop();
+        } finally {
+          if (stream != null) await stream.dispose();
+        }
+      }
+    });
+    _microphoneRelease = release;
+    return release;
   }
 
   Future<void> _subscribeToRoom() async {
@@ -1714,7 +2016,20 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     unawaited(_endVoiceSession(updateStatus: false));
   }
 
+  void _beginRemotePtt() {
+    if (_pttPointer != null ||
+        !_isConnected ||
+        _callFailed ||
+        _localWalkieMode) {
+      return;
+    }
+    _pttPointer = _remotePttPointer;
+    if (mounted) setState(() {});
+    unawaited(_startTransmission());
+  }
+
   Future<void> _startTransmission() async {
+    if (_isRequestingFloor || _isTransmitting) return;
     if (!VoicePttPolicy.allowsRemotePtt(
       localWalkieMode: _localWalkieMode,
       callFailed: _callFailed,
@@ -1726,46 +2041,100 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       }
       return;
     }
-    if (_localAudioTrack == null || _peerConnection == null) {
+    if (_peerConnection == null) {
       if (mounted) {
-        setState(() => _status = 'Conectando el audio remoto; todavía no se transmite.');
+        setState(
+          () =>
+              _status = 'Conectando el audio remoto; todavía no se transmite.',
+        );
       }
       _startConnectionAttempt();
       return;
     }
 
-    _remoteBusyReply = false;
-    if (_walkieIntentChannel != null) {
-      await _walkieIntentChannel!.sendBroadcastMessage(
-        event: 'voice_intent',
-        payload: {
-          'sender': _userId,
-          'senderName': _profileName,
-          'target': _selected.id,
-        },
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 700));
-      if (_remoteBusyReply || _pttPointer == null || !mounted) return;
-    }
+    _isRequestingFloor = true;
+    try {
+      _remoteBusyReply = false;
+      if (_walkieIntentChannel != null) {
+        await _walkieIntentChannel!.sendBroadcastMessage(
+          event: 'voice_intent',
+          payload: {
+            'sender': _userId,
+            'senderName': _profileName,
+            'target': _selected.id,
+          },
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        if (_remoteBusyReply || _pttPointer == null || !mounted) return;
+      }
 
-    if (_pttPointer == null || !mounted) return;
-    _localAudioTrack!.enabled = true;
-    setState(() => _isTransmitting = true);
+      if (_pttPointer == null || !mounted) return;
+      _isTransmitting = true;
+      setState(() {});
+      if (!await _syncVoiceAudioFocus()) {
+        _stopTransmission();
+        return;
+      }
+      if (!kIsWeb) {
+        try {
+          await _walkieChannel.invokeMethod<bool>('playPttConfirmation');
+        } on PlatformException catch (error) {
+          _stopTransmission();
+          if (mounted) {
+            setState(
+              () => _status =
+                  'No se pudo reproducir el tono PTT: ${error.message}',
+            );
+          }
+          return;
+        }
+        if (_pttPointer == null || !mounted) {
+          await _syncVoiceAudioFocus(force: true);
+          return;
+        }
+      }
+      if (!await _attachMicrophoneForPtt()) {
+        _stopTransmission();
+        return;
+      }
+      setState(() => _isTransmitting = true);
+    } catch (error) {
+      _stopTransmission();
+      if (mounted) {
+        setState(() => _status = 'No se pudo iniciar el PTT: $error');
+      }
+    } finally {
+      _isRequestingFloor = false;
+    }
   }
 
   void _stopTransmission() {
     final wasPressed = _pttPointer != null;
+    final wasTransmitting = _isTransmitting;
     _pttPointer = null;
+    _isTransmitting = false;
     _localAudioTrack?.enabled = false;
-    if (mounted && (wasPressed || _isTransmitting)) {
+    unawaited(_releaseLocalMicrophoneCapture());
+    unawaited(_syncVoiceAudioFocus());
+    if (mounted && (wasPressed || wasTransmitting)) {
       setState(() => _isTransmitting = false);
     }
   }
 
-  Future<void> _endVoiceSession({bool updateStatus = true}) async {
+  Future<void> _endVoiceSession({
+    bool updateStatus = true,
+    bool preserveBackgroundService = false,
+  }) async {
     _pttPointer = null;
     _isTransmitting = false;
     _localAudioTrack?.enabled = false;
+    _remoteAudioActivityTimer?.cancel();
+    _remoteAudioActivityTimer = null;
+    _disconnectGraceTimer?.cancel();
+    _disconnectGraceTimer = null;
+    _remoteVoiceActive = false;
+    await _syncVoiceAudioFocus();
+    await _releaseLocalMicrophoneCapture();
     final roomId = _activeRoomId;
     final role = _role;
     final roomIsPublished = _roomIsPublished;
@@ -1812,13 +2181,16 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
                 }
               }
             } finally {
-              if (!kIsWeb) {
+              if (!kIsWeb && !preserveBackgroundService) {
                 try {
-                  await _walkieChannel.invokeMethod<void>(
-                    'releaseAudioResources',
-                  );
+                  await _walkieChannel.invokeMethod<void>('stopRemoteVoice');
+                  _remoteVoiceServiceStarted = false;
                 } on PlatformException {
-                  // The Android activity may already be shutting down.
+                  if (mounted) {
+                    setState(
+                      () => _status = 'No se pudo detener el servicio de voz en segundo plano.',
+                    );
+                  }
                 }
               }
               if (updateStatus && mounted) {
@@ -1839,6 +2211,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   }
 
   Future<void> _retryVoiceConnection() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
     await _endVoiceSession(updateStatus: false);
     if (!mounted) return;
     setState(() {
@@ -1849,6 +2224,10 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   }
 
   Future<void> _disposeCall() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _disconnectGraceTimer?.cancel();
+    _disconnectGraceTimer = null;
     final pending = _connectionAttempt;
     if (pending != null) await pending;
     if (_localWalkieMode && !kIsWeb) {
@@ -1888,16 +2267,21 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       _usageTimer = null;
       unawaited(_flushForegroundUsage(force: true));
       _stopTransmission();
-      if (state == AppLifecycleState.inactive ||
-          state == AppLifecycleState.paused ||
-          state == AppLifecycleState.hidden ||
-          state == AppLifecycleState.detached) {
+      if (_localWalkieMode &&
+          (state == AppLifecycleState.inactive ||
+              state == AppLifecycleState.paused ||
+              state == AppLifecycleState.hidden ||
+              state == AppLifecycleState.detached)) {
         unawaited(_releaseAudioWhenBackgrounded());
       }
     } else if (!wasInForeground && !_localWalkieMode) {
       _startForegroundUsageTracking();
-      _connectionAttempt = null;
-      _startConnectionAttempt();
+      if (_peerConnection == null &&
+          _activeRoomId == null &&
+          _connectionAttempt == null &&
+          _reconnectTimer == null) {
+        _startConnectionAttempt();
+      }
     }
   }
 
@@ -1933,7 +2317,8 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     if (mounted) {
       setState(() {
         _callFailed = false;
-        _status = 'Audio liberado en segundo plano. Vuelve a Dido para reconectar.';
+        _status =
+            'Audio liberado en segundo plano. Vuelve a Dido para reconectar.';
       });
     }
   }
@@ -1942,6 +2327,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _usageTimer?.cancel();
+    _remoteAudioActivityTimer?.cancel();
+    _reconnectTimer?.cancel();
+    _disconnectGraceTimer?.cancel();
     unawaited(_flushForegroundUsage(force: true));
     _localAudioTrack?.enabled = false;
     unawaited(_disposeCall());
@@ -2005,6 +2393,34 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
                     child: _ChannelChat(
                       key: ValueKey(_selected.id),
                       messages: _messages[_selected.id] ?? const <_Message>[],
+                      voiceRecordingActive: _voiceRecordingActive,
+                      voiceRecordingPath: _voiceRecordingPath,
+                      voiceRecordingDuration: _voiceRecordingDuration,
+                      voiceDestinationName: _voiceDestinationName,
+                      voicePreviewPlaying: _voicePreviewPlaying,
+                      onStartRoomVoice: () =>
+                          unawaited(_beginRoomVoiceRecording()),
+                      onStopVoice: () => unawaited(_stopVoiceRecording()),
+                      onCancelVoice: () => unawaited(_cancelVoiceRecording()),
+                      onRetryVoice: () => unawaited(_retryVoiceRecording()),
+                      onSendVoice: () => unawaited(_sendVoiceRecording()),
+                      onPreviewVoice: () =>
+                          unawaited(_playVoiceRecordingPreview()),
+                      onPrivateVoice: (senderId, senderName) {
+                        final contact = _contacts.cast<_Contact?>().firstWhere(
+                          (item) => item?.id == senderId,
+                          orElse: () => null,
+                        );
+                        if (contact != null) {
+                          unawaited(_beginPrivateVoiceRecording(contact));
+                        } else {
+                          _photoNotice(
+                            'Mantén presionado el avatar desde la lista de participantes.',
+                          );
+                        }
+                      },
+                      onPlayMessageVoice: (message) =>
+                          unawaited(_playVoiceMessage(message)),
                       onSend: (text, color) =>
                           unawaited(_sendChatMessage(text, color: color)),
                       onDelete: (messageId) =>
@@ -2371,34 +2787,34 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
                     ),
                   if (_localWalkieRouteDiagnostic.isNotEmpty)
                     ExpansionTile(
-                        tilePadding: EdgeInsets.zero,
-                        childrenPadding: const EdgeInsets.only(bottom: 6),
-                        title: const Text(
-                          'Diagnóstico Bluetooth',
-                          style: TextStyle(fontSize: 12),
+                      tilePadding: EdgeInsets.zero,
+                      childrenPadding: const EdgeInsets.only(bottom: 6),
+                      title: const Text(
+                        'Diagnóstico Bluetooth',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      children: [
+                        Text(
+                          _localWalkieRouteDiagnostic,
+                          style: const TextStyle(color: _muted, fontSize: 11),
                         ),
-                        children: [
-                          Text(
-                            _localWalkieRouteDiagnostic,
-                            style: const TextStyle(color: _muted, fontSize: 11),
-                          ),
-                          for (final (kind, devices) in [
-                            ('Entradas', localInputs),
-                            ('Salidas', localOutputs),
-                          ])
-                            for (final (index, device) in devices.indexed)
-                              Align(
-                                alignment: Alignment.centerLeft,
-                                child: Text(
-                                  '$kind · ${LocalWalkieRouteGuard.routeLabel(device, input: kind == 'Entradas', index: index, count: devices.length)} · ID ${device['id']} · canales ${device['channels'] ?? 'no reportados'}',
-                                  style: const TextStyle(
-                                    color: _muted,
-                                    fontSize: 10,
-                                  ),
+                        for (final (kind, devices) in [
+                          ('Entradas', localInputs),
+                          ('Salidas', localOutputs),
+                        ])
+                          for (final (index, device) in devices.indexed)
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                '$kind · ${LocalWalkieRouteGuard.routeLabel(device, input: kind == 'Entradas', index: index, count: devices.length)} · ID ${device['id']} · canales ${device['channels'] ?? 'no reportados'}',
+                                style: const TextStyle(
+                                  color: _muted,
+                                  fontSize: 10,
                                 ),
                               ),
-                        ],
-                      ),
+                            ),
+                      ],
+                    ),
                   if (_localWalkieMode) ...[
                     const SizedBox(height: 8),
                     const Text(
@@ -2412,6 +2828,14 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
                       padding: EdgeInsets.only(top: 6),
                       child: Text(
                         'El envío por lado requiere aprobar las dos pruebas escuchando ambos auriculares.',
+                        style: TextStyle(color: _muted, fontSize: 11),
+                      ),
+                    ),
+                  if (!kIsWeb && !_localWalkieMode)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Volumen + funciona con Dido visible: mantén 2.5 s y suelta para terminar. En segundo plano o con la pantalla bloqueada, usa Hablar/Soltar en la notificación; Android no garantiza entregar las teclas de volumen a una app en segundo plano.',
                         style: TextStyle(color: _muted, fontSize: 11),
                       ),
                     ),
@@ -2531,6 +2955,13 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
                       image: contact.avatar,
                       imageBytes: contact.avatarBytes,
                       subtitle: 'Integrante del canal',
+                      onPrivateVoiceStart: () =>
+                          unawaited(_beginPrivateVoiceRecording(contact)),
+                      onPrivateVoiceStop: () {
+                        if (_voiceRecordingActive) {
+                          unawaited(_stopVoiceRecording());
+                        }
+                      },
                     ),
                   _UserRow(
                     name: _profileName,
@@ -2864,18 +3295,170 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
     });
     await _subscribeToChat(conversation);
     await _loadMessages(conversation.id);
-    if (connectVoice &&
-        !kIsWeb &&
-        mounted &&
-        switchId == _conversationSwitch) {
+    if (connectVoice && !kIsWeb && mounted && switchId == _conversationSwitch) {
       _startConnectionAttempt();
     }
   }
 
-  Future<void> _sendChatMessage(
-    String text, {
-    String color = '#E8EDF2',
-  }) async {
+  Future<bool> _prepareVoiceRecordingPermission() async {
+    if (kIsWeb) {
+      _photoNotice('Las notas de voz están disponibles en Android.');
+      return false;
+    }
+    if (!_voiceNotesAvailable) {
+      _photoNotice('Aplica primero la migración de notas de voz en Supabase.');
+      return false;
+    }
+    final status = await Permission.microphone.request();
+    if (!status.isGranted) {
+      _photoNotice('Concede el permiso de micrófono para grabar notas.');
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _beginRoomVoiceRecording() async {
+    if (!await _prepareVoiceRecordingPermission()) return;
+    await _beginVoiceRecording(_selected.id, _selected.name);
+  }
+
+  Future<void> _beginPrivateVoiceRecording(_Contact contact) async {
+    if (!await _prepareVoiceRecordingPermission()) return;
+    try {
+      final conversation = await _openDirectConversation(contact);
+      await _beginVoiceRecording(
+        conversation.id,
+        'Chat privado con ${contact.name}',
+      );
+    } catch (error) {
+      _photoNotice('No se pudo preparar el chat privado: $error');
+    }
+  }
+
+  Future<void> _beginVoiceRecording(
+    String destinationId,
+    String destinationName,
+  ) async {
+    if (_voiceRecordingActive || _voiceRecordingPath != null) return;
+    try {
+      await _walkieChannel.invokeMethod<bool>('startVoiceRecording');
+      if (!mounted) return;
+      setState(() {
+        _voiceDestinationId = destinationId;
+        _voiceDestinationName = destinationName;
+        _voiceRecordingActive = true;
+        _voiceRecordingPath = null;
+      });
+    } catch (error) {
+      _photoNotice('No se pudo comenzar la nota de voz: $error');
+    }
+  }
+
+  Future<void> _stopVoiceRecording() async {
+    if (!_voiceRecordingActive) return;
+    try {
+      final response = await _walkieChannel.invokeMethod<Map>(
+        'stopVoiceRecording',
+      );
+      if (!mounted || response == null) return;
+      setState(() {
+        _voiceRecordingActive = false;
+        _voiceRecordingPath = response['path'] as String?;
+        _voiceRecordingDuration = (response['duration'] as num?)?.toInt() ?? 1;
+      });
+    } catch (error) {
+      await _cancelVoiceRecording();
+      _photoNotice('No se pudo finalizar la nota: $error');
+    }
+  }
+
+  Future<void> _cancelVoiceRecording() async {
+    try {
+      await _walkieChannel.invokeMethod<bool>('cancelVoiceRecording');
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _voiceRecordingActive = false;
+      _voiceRecordingPath = null;
+      _voiceRecordingDuration = 0;
+      _voiceDestinationId = null;
+      _voiceDestinationName = '';
+      _voicePreviewPlaying = false;
+    });
+  }
+
+  Future<void> _retryVoiceRecording() async {
+    final destinationId = _voiceDestinationId;
+    final destinationName = _voiceDestinationName;
+    await _cancelVoiceRecording();
+    if (destinationId != null) {
+      await _beginVoiceRecording(destinationId, destinationName);
+    }
+  }
+
+  Future<void> _sendVoiceRecording() async {
+    final destinationId = _voiceDestinationId;
+    final destinationName = _voiceDestinationName;
+    final localPath = _voiceRecordingPath;
+    final duration = _voiceRecordingDuration;
+    if (destinationId == null ||
+        localPath == null ||
+        duration < 1 ||
+        !_voiceNotesAvailable) {
+      return;
+    }
+    try {
+      final bytes = await readLocalFileBytes(localPath);
+      final messageId = _newUuid();
+      final storagePath = '$destinationId/$_userId/$messageId.m4a';
+      await _supabase.storage
+          .from(_voiceNotesBucket)
+          .uploadBinary(
+            storagePath,
+            bytes,
+            fileOptions: const FileOptions(
+              contentType: 'audio/mp4',
+              upsert: false,
+            ),
+          );
+      final message = <String, dynamic>{
+        'conversation_id': destinationId,
+        'sender_id': _userId,
+        'body': 'Nota de voz',
+        'voice_path': storagePath,
+        'voice_duration_seconds': duration,
+        'id': messageId,
+      };
+      if (_chatEnhancementsAvailable) message['text_color'] = '#E8EDF2';
+      await _supabase.from('chat_messages').insert(message);
+      await _cancelVoiceRecording();
+      _photoNotice('Nota de voz enviada a $destinationName');
+    } catch (error) {
+      _photoNotice('No se pudo enviar la nota de voz: $error');
+    }
+  }
+
+  Future<void> _playVoiceRecordingPreview() async {
+    final path = _voiceRecordingPath;
+    if (path == null) return;
+    setState(() => _voicePreviewPlaying = true);
+    await _walkieChannel.invokeMethod<bool>('playVoiceNote', {'path': path});
+  }
+
+  Future<void> _playVoiceMessage(_Message message) async {
+    final voicePath = message.voicePath;
+    if (voicePath == null) return;
+    try {
+      final url = await _supabase.storage
+          .from(_voiceNotesBucket)
+          .createSignedUrl(voicePath, 3600);
+      await _walkieChannel.invokeMethod<bool>('playVoiceNote', {'path': url});
+    } catch (error) {
+      _photoNotice('No se pudo abrir la nota de voz: $error');
+    }
+  }
+
+  Future<void> _sendChatMessage(String text, {String color = '#E8EDF2'}) async {
     final body = text.trim();
     if (body.isEmpty) return;
     try {
@@ -2896,7 +3479,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
       await _supabase.from('chat_messages').delete().eq('id', messageId);
       if (!mounted) return;
       setState(() {
-        _messages[_selected.id]?.removeWhere((message) => message.id == messageId);
+        _messages[_selected.id]?.removeWhere(
+          (message) => message.id == messageId,
+        );
         _messageIds.remove(messageId);
       });
     } catch (error) {
@@ -2915,7 +3500,9 @@ class _WalkieTalkieScreenState extends State<WalkieTalkieScreen>
         final messages = _messages[_selected.id];
         if (messages == null) return;
         final index = messages.indexWhere((message) => message.id == messageId);
-        if (index >= 0) messages[index] = messages[index].copyWith(isPinned: pin);
+        if (index >= 0) {
+          messages[index] = messages[index].copyWith(isPinned: pin);
+        }
       });
     } catch (error) {
       _photoNotice('No se pudo fijar el mensaje: $error');
@@ -3487,6 +4074,8 @@ class _UserRow extends StatelessWidget {
     this.avatar,
     this.active = false,
     this.transmitting = false,
+    this.onPrivateVoiceStart,
+    this.onPrivateVoiceStop,
   });
 
   final String name;
@@ -3496,6 +4085,9 @@ class _UserRow extends StatelessWidget {
   final Widget? avatar;
   final bool active;
   final bool transmitting;
+  final VoidCallback? onPrivateVoiceStart;
+  final VoidCallback? onPrivateVoiceStop;
+  static final Map<String, VoidCallback> holdTimers = <String, VoidCallback>{};
 
   @override
   Widget build(BuildContext context) {
@@ -3506,7 +4098,28 @@ class _UserRow extends StatelessWidget {
       ),
       child: Row(
         children: [
-          avatar ?? _Avatar(image: image, imageBytes: imageBytes),
+          GestureDetector(
+            onLongPressStart: onPrivateVoiceStart == null
+                ? null
+                : (_) {
+                    var fired = false;
+                    final hold = Timer(const Duration(seconds: 2), () {
+                      fired = true;
+                      onPrivateVoiceStart?.call();
+                    });
+                    holdTimers[name] = () {
+                      hold.cancel();
+                      if (fired) onPrivateVoiceStop?.call();
+                    };
+                  },
+            onLongPressEnd: onPrivateVoiceStart == null
+                ? null
+                : (_) => holdTimers.remove(name)?.call(),
+            onLongPressCancel: onPrivateVoiceStart == null
+                ? null
+                : () => holdTimers.remove(name)?.call(),
+            child: avatar ?? _Avatar(image: image, imageBytes: imageBytes),
+          ),
           const SizedBox(width: 11),
           Expanded(
             child: Column(
@@ -3687,6 +4300,8 @@ class _Message {
     this.textColor = '#E8EDF2',
     this.isPinned = false,
     this.avatarBytes,
+    this.voicePath,
+    this.voiceDurationSeconds,
   });
 
   final String id;
@@ -3698,6 +4313,8 @@ class _Message {
   final bool isMine;
   final String textColor;
   final bool isPinned;
+  final String? voicePath;
+  final int? voiceDurationSeconds;
 
   _Message copyWith({bool? isPinned}) => _Message(
     id: id,
@@ -3709,6 +4326,8 @@ class _Message {
     avatarBytes: avatarBytes,
     textColor: textColor,
     isPinned: isPinned ?? this.isPinned,
+    voicePath: voicePath,
+    voiceDurationSeconds: voiceDurationSeconds,
   );
 }
 
@@ -3719,12 +4338,38 @@ class _ChannelChat extends StatefulWidget {
     required this.onSend,
     required this.onDelete,
     required this.onPin,
+    required this.voiceRecordingActive,
+    required this.voiceRecordingPath,
+    required this.voiceRecordingDuration,
+    required this.voiceDestinationName,
+    required this.voicePreviewPlaying,
+    required this.onStartRoomVoice,
+    required this.onStopVoice,
+    required this.onCancelVoice,
+    required this.onRetryVoice,
+    required this.onSendVoice,
+    required this.onPreviewVoice,
+    required this.onPrivateVoice,
+    required this.onPlayMessageVoice,
   });
 
   final List<_Message> messages;
   final void Function(String text, String color) onSend;
   final ValueChanged<String> onDelete;
   final void Function(String id, bool pin) onPin;
+  final bool voiceRecordingActive;
+  final String? voiceRecordingPath;
+  final int voiceRecordingDuration;
+  final String voiceDestinationName;
+  final bool voicePreviewPlaying;
+  final VoidCallback onStartRoomVoice;
+  final VoidCallback onStopVoice;
+  final VoidCallback onCancelVoice;
+  final VoidCallback onRetryVoice;
+  final VoidCallback onSendVoice;
+  final VoidCallback onPreviewVoice;
+  final void Function(String senderId, String senderName) onPrivateVoice;
+  final void Function(_Message message) onPlayMessageVoice;
 
   @override
   State<_ChannelChat> createState() => _ChannelChatState();
@@ -3777,13 +4422,12 @@ class _ChannelChatState extends State<_ChannelChat> {
                 child: GridView.builder(
                   shrinkWrap: true,
                   itemCount: DidoRetro.emojis.length,
-                  gridDelegate:
-                      const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 3,
-                        childAspectRatio: 2.5,
-                        crossAxisSpacing: 8,
-                        mainAxisSpacing: 8,
-                      ),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    childAspectRatio: 2.5,
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
+                  ),
                   itemBuilder: (context, index) {
                     final emoji = DidoRetro.emojis[index];
                     return InkWell(
@@ -3900,9 +4544,94 @@ class _ChannelChatState extends State<_ChannelChat> {
                     message: widget.messages[index],
                     onDelete: widget.onDelete,
                     onPin: widget.onPin,
+                    onPrivateVoiceStart: () => widget.onPrivateVoice(
+                      widget.messages[index].senderId,
+                      widget.messages[index].sender,
+                    ),
+                    onPrivateVoiceStop: () {
+                      if (widget.voiceRecordingActive) widget.onStopVoice();
+                    },
+                    onPlayVoice: () =>
+                        widget.onPlayMessageVoice(widget.messages[index]),
                   ),
                 ),
         ),
+        if (widget.voiceRecordingActive || widget.voiceRecordingPath != null)
+          Container(
+            margin: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF27343D),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: widget.voiceRecordingActive ? _accent : _turquoise,
+              ),
+            ),
+            child: widget.voiceRecordingActive
+                ? Row(
+                    children: [
+                      const Icon(
+                        Icons.fiber_manual_record_rounded,
+                        color: _accent,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Grabando para: ${widget.voiceDestinationName}',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      FilledButton(
+                        onPressed: widget.onStopVoice,
+                        child: const Text('Detener'),
+                      ),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Destino: ${widget.voiceDestinationName}',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Nota de ${widget.voiceRecordingDuration} s',
+                        style: const TextStyle(color: _muted),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          IconButton(
+                            tooltip: widget.voicePreviewPlaying
+                                ? 'Reproduciendo'
+                                : 'Reproducir',
+                            onPressed: widget.onPreviewVoice,
+                            icon: Icon(
+                              widget.voicePreviewPlaying
+                                  ? Icons.graphic_eq_rounded
+                                  : Icons.play_arrow_rounded,
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: widget.onRetryVoice,
+                            child: const Text('Reintentar'),
+                          ),
+                          TextButton(
+                            onPressed: widget.onCancelVoice,
+                            child: const Text('Cancelar'),
+                          ),
+                          const Spacer(),
+                          FilledButton.icon(
+                            onPressed: widget.onSendVoice,
+                            icon: const Icon(Icons.send_rounded),
+                            label: const Text('Enviar'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 14),
           child: Row(
@@ -3954,6 +4683,20 @@ class _ChannelChatState extends State<_ChannelChat> {
                 ),
               ),
               const SizedBox(width: 10),
+              IconButton(
+                tooltip: widget.voiceRecordingActive
+                    ? 'Detener nota de voz'
+                    : 'Grabar nota para ${widget.voiceDestinationName.isEmpty ? 'esta sala' : widget.voiceDestinationName}',
+                onPressed: widget.voiceRecordingActive
+                    ? widget.onStopVoice
+                    : widget.onStartRoomVoice,
+                icon: Icon(
+                  widget.voiceRecordingActive
+                      ? Icons.stop_circle_rounded
+                      : Icons.mic_rounded,
+                  color: widget.voiceRecordingActive ? _accent : _turquoise,
+                ),
+              ),
               IconButton.filled(
                 tooltip: 'Enviar mensaje',
                 onPressed: _send,
@@ -3978,11 +4721,19 @@ class _ChatBubble extends StatelessWidget {
     required this.message,
     required this.onDelete,
     required this.onPin,
+    required this.onPrivateVoiceStart,
+    required this.onPrivateVoiceStop,
+    required this.onPlayVoice,
   });
 
   final _Message message;
   final ValueChanged<String> onDelete;
   final void Function(String id, bool pin) onPin;
+  final VoidCallback onPrivateVoiceStart;
+  final VoidCallback onPrivateVoiceStop;
+  final VoidCallback onPlayVoice;
+  static final Map<String, VoidCallback> holdStartTimers =
+      <String, VoidCallback>{};
 
   @override
   Widget build(BuildContext context) {
@@ -3991,7 +4742,26 @@ class _ChatBubble extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (!mine) ...[
-          _Avatar(image: 0, imageBytes: message.avatarBytes),
+          GestureDetector(
+            onLongPressStart: (_) {
+              var fired = false;
+              final hold = Timer(const Duration(seconds: 2), () {
+                fired = true;
+                onPrivateVoiceStart();
+              });
+              holdStartTimers[message.id] = () {
+                hold.cancel();
+                if (fired) onPrivateVoiceStop();
+              };
+            },
+            onLongPressEnd: (_) {
+              holdStartTimers.remove(message.id)?.call();
+            },
+            onLongPressCancel: () {
+              holdStartTimers.remove(message.id)?.call();
+            },
+            child: _Avatar(image: 0, imageBytes: message.avatarBytes),
+          ),
           const SizedBox(width: 11),
         ],
         Expanded(
@@ -4037,9 +4807,7 @@ class _ChatBubble extends StatelessWidget {
                       bottomRight: Radius.circular(mine ? 5 : 16),
                     ),
                     border: Border.all(
-                      color: mine
-                          ? _turquoise.withValues(alpha: 0.26)
-                          : _line,
+                      color: mine ? _turquoise.withValues(alpha: 0.26) : _line,
                     ),
                     boxShadow: const [
                       BoxShadow(
@@ -4052,27 +4820,43 @@ class _ChatBubble extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text.rich(
-                        TextSpan(
-                          children: DidoRetro.messageSpans(
-                            message.text,
-                            style: TextStyle(
-                              color: _colorFromHex(message.textColor),
-                              height: 1.32,
+                      if (message.voicePath != null)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'Reproducir nota de voz',
+                              onPressed: onPlayVoice,
+                              icon: const Icon(Icons.play_circle_fill_rounded),
+                            ),
+                            Text(
+                              '${message.voiceDurationSeconds ?? 1} s · Nota de voz',
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        )
+                      else
+                        Text.rich(
+                          TextSpan(
+                            children: DidoRetro.messageSpans(
+                              message.text,
+                              style: TextStyle(
+                                color: _colorFromHex(message.textColor),
+                                height: 1.32,
+                              ),
                             ),
                           ),
+                          style: const TextStyle(fontSize: 15),
                         ),
-                        style: const TextStyle(fontSize: 15),
-                      ),
                       const SizedBox(height: 5),
                       Align(
                         alignment: Alignment.centerRight,
                         child: Text(
                           message.time,
-                          style: const TextStyle(
-                            color: _muted,
-                            fontSize: 10,
-                          ),
+                          style: const TextStyle(color: _muted, fontSize: 10),
                         ),
                       ),
                     ],

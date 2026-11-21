@@ -6,6 +6,22 @@ import org.junit.Test
 
 class LocalWalkieAudioTest {
     @Test
+    fun volumePttRequiresAContinuousHoldAndTriggersOnlyOnce() {
+        val state = VolumePttKeyState()
+
+        assertEquals(true, state.press(100, false))
+        assertEquals(false, state.press(110, true))
+        assertEquals(false, state.triggerIfDue(2599))
+        assertEquals(true, state.triggerIfDue(2600))
+        assertEquals(false, state.triggerIfDue(2700))
+        assertEquals(true, state.release())
+
+        assertEquals(true, state.press(3000, false))
+        assertEquals(false, state.release())
+        assertEquals(null, state.release())
+    }
+
+    @Test
     fun oneBluetoothAddressAndInputAllowCalibration() {
         assertEquals(true, LocalWalkieAudio.canCalibrate(1, 1))
         assertEquals(false, LocalWalkieAudio.canCalibrate(0, 1))

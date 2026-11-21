@@ -16,12 +16,16 @@ import android.media.AudioRecord
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.MediaPlayer
 import android.media.ToneGenerator
+import android.media.AudioFocusRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -30,6 +34,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,6 +58,7 @@ class MainActivity : FlutterActivity() {
         private const val SAMPLE_RATE = 16000
         private const val MAX_RECORD_MS = 30000L
         private const val CALIBRATION_RECORD_MS = 2500L
+        private const val VOLUME_PTT_HOLD_MS = 2500L
     }
 
     private lateinit var audioManager: AudioManager
@@ -75,10 +81,31 @@ class MainActivity : FlutterActivity() {
     @Volatile private var playbackActive = false
     @Volatile private var playbackTrack: AudioTrack? = null
     @Volatile private var activityPaused = false
+    @Volatile private var remoteVoiceActive = false
+    private var voiceAudioFocusRequest: AudioFocusRequest? = null
+    private val legacyVoiceFocusListener = AudioManager.OnAudioFocusChangeListener { }
+    private val volumePttKeyState = VolumePttKeyState(VOLUME_PTT_HOLD_MS)
+    private var pendingVolumeKeyDown: KeyEvent? = null
+    private var voiceRecorder: MediaRecorder? = null
+    private var voicePlayer: MediaPlayer? = null
+    private var voiceRecordingFile: File? = null
+    private var voiceRecordingStartedAt = 0L
     private val handler = Handler(Looper.getMainLooper())
+    private val volumePttHold = Runnable {
+        if (volumePttKeyState.triggerIfDue(SystemClock.uptimeMillis())) {
+            eventSink?.success(mapOf("type" to "remote_ptt_down", "source" to "volume"))
+        }
+    }
     private val activeTones = mutableSetOf<ToneGenerator>()
     private val captureTimeout = Runnable { finishCapture(play = true, timedOut = true) }
     private var lastCommandAt = 0L
+
+    private val remoteVoiceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val event = intent?.getStringExtra(RemoteVoiceService.EXTRA_EVENT) ?: return
+            eventSink?.success(mapOf("type" to event))
+        }
+    }
 
     private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -221,6 +248,55 @@ class MainActivity : FlutterActivity() {
                         resetAudioRouting()
                         result.success(true)
                     }
+                    "startRemoteVoice" -> {
+                        try {
+                            RemoteVoiceService.start(this)
+                            remoteVoiceActive = true
+                            result.success(true)
+                        } catch (error: Exception) {
+                            result.error(
+                                "REMOTE_VOICE_SERVICE_FAILED",
+                                "No se pudo iniciar el servicio de voz en segundo plano: ${error.message}",
+                                null,
+                            )
+                        }
+                    }
+                    "stopRemoteVoice" -> {
+                        stopRemoteVoice()
+                        result.success(true)
+                    }
+                    "setVoiceAudioActive" -> {
+                        val active = call.argument<Boolean>("active") ?: false
+                        try {
+                            setVoiceAudioActive(active)
+                            result.success(true)
+                        } catch (error: Exception) {
+                            result.error(
+                                "AUDIO_FOCUS_FAILED",
+                                "No se pudo cambiar el foco de audio: ${error.message}",
+                                null,
+                            )
+                        }
+                    }
+                    "playPttConfirmation" -> playPttConfirmation(result)
+                    "startVoiceRecording" -> startVoiceRecording(result)
+                    "stopVoiceRecording" -> stopVoiceRecording(result)
+                    "cancelVoiceRecording" -> {
+                        cancelVoiceRecording()
+                        result.success(true)
+                    }
+                    "playVoiceNote" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.error("INVALID_VOICE_PATH", "Falta la ruta del audio.", null)
+                        } else {
+                            playVoiceNote(path, result)
+                        }
+                    }
+                    "stopVoiceNote" -> {
+                        stopVoiceNote()
+                        result.success(true)
+                    }
                     "showBusyNotification" -> {
                         val sender = call.argument<String>("sender") ?: "Alguien"
                         showBusyNotification(sender)
@@ -250,12 +326,21 @@ class MainActivity : FlutterActivity() {
         } else {
             registerReceiver(bluetoothReceiver, filter)
         }
+        val remoteFilter = IntentFilter(RemoteVoiceService.EVENT_ACTION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(remoteVoiceReceiver, remoteFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(remoteVoiceReceiver, remoteFilter)
+        }
     }
 
     override fun onPause() {
         activityPaused = true
-        stopWalkie()
-        resetAudioRouting()
+        cancelPendingVolumeKey()
+        if (!remoteVoiceActive) {
+            stopWalkie()
+            resetAudioRouting()
+        }
         super.onPause()
     }
 
@@ -265,15 +350,274 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        stopWalkie()
+        if (!remoteVoiceActive) stopWalkie()
+        cancelVoiceRecording()
+        stopVoiceNote()
         try {
             unregisterReceiver(bluetoothReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+        try {
+            unregisterReceiver(remoteVoiceReceiver)
         } catch (_: IllegalArgumentException) {
         }
         if (::audioRoutingHandler.isInitialized) {
             audioRoutingHandler.looper.quitSafely()
         }
         super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!remoteVoiceActive || event.keyCode != KeyEvent.KEYCODE_VOLUME_UP) {
+            return super.dispatchKeyEvent(event)
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (volumePttKeyState.press(event.downTime, event.repeatCount > 0)) {
+                pendingVolumeKeyDown = KeyEvent(event)
+                handler.postDelayed(volumePttHold, VOLUME_PTT_HOLD_MS)
+            }
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_UP) {
+            handler.removeCallbacks(volumePttHold)
+            val wasPtt = volumePttKeyState.release() ?: return super.dispatchKeyEvent(event)
+            val downEvent = pendingVolumeKeyDown
+            pendingVolumeKeyDown = null
+            if (wasPtt) {
+                eventSink?.success(mapOf("type" to "remote_ptt_up", "source" to "volume"))
+            } else if (downEvent != null) {
+                super.dispatchKeyEvent(downEvent)
+                super.dispatchKeyEvent(KeyEvent(event))
+            }
+            return true
+        }
+        return true
+    }
+
+    private fun stopRemoteVoice() {
+        remoteVoiceActive = false
+        cancelPendingVolumeKey()
+        setVoiceAudioActive(false)
+        RemoteVoiceService.stop(this)
+    }
+
+    private fun cancelPendingVolumeKey() {
+        handler.removeCallbacks(volumePttHold)
+        val wasPtt = volumePttKeyState.release()
+        val downEvent = pendingVolumeKeyDown
+        pendingVolumeKeyDown = null
+        if (wasPtt == true) {
+            eventSink?.success(mapOf("type" to "remote_ptt_up", "source" to "volume"))
+        } else if (wasPtt == false && downEvent != null) {
+            super.dispatchKeyEvent(downEvent)
+            super.dispatchKeyEvent(
+                KeyEvent(
+                    downEvent.downTime,
+                    SystemClock.uptimeMillis(),
+                    KeyEvent.ACTION_UP,
+                    downEvent.keyCode,
+                    0,
+                ),
+            )
+        }
+    }
+
+    private fun setVoiceAudioActive(active: Boolean) {
+        if (active) {
+            val attributes = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attributes)
+                    .setOnAudioFocusChangeListener { }
+                    .setAcceptsDelayedFocusGain(false)
+                    .build()
+                val result = audioManager.requestAudioFocus(request)
+                if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    throw IllegalStateException("Android no concedió el foco de audio.")
+                }
+                voiceAudioFocusRequest = request
+            } else {
+                @Suppress("DEPRECATION")
+                val result = audioManager.requestAudioFocus(
+                    legacyVoiceFocusListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                )
+                if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    throw IllegalStateException("Android no concedió el foco de audio.")
+                }
+            }
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            voiceAudioFocusRequest?.let(audioManager::abandonAudioFocusRequest)
+            voiceAudioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(legacyVoiceFocusListener)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.clearCommunicationDevice()
+        }
+        audioManager.mode = AudioManager.MODE_NORMAL
+        audioManager.isSpeakerphoneOn = false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startVoiceRecording(result: MethodChannel.Result) {
+        if (voiceRecorder != null) {
+            result.error("VOICE_RECORDING_ACTIVE", "Ya hay una nota de voz grabándose.", null)
+            return
+        }
+        stopVoiceNote()
+        try {
+            val file = File(cacheDir, "dido-voice-${SystemClock.uptimeMillis()}.m4a")
+            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                MediaRecorder()
+            }
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioEncodingBitRate(128000)
+            recorder.setAudioSamplingRate(44100)
+            recorder.setMaxDuration(120000)
+            recorder.setOutputFile(file.absolutePath)
+            recorder.prepare()
+            recorder.start()
+            voiceRecorder = recorder
+            voiceRecordingFile = file
+            voiceRecordingStartedAt = SystemClock.elapsedRealtime()
+            result.success(mapOf("path" to file.absolutePath))
+        } catch (error: Exception) {
+            cancelVoiceRecording()
+            result.error(
+                "VOICE_RECORDING_FAILED",
+                "No se pudo iniciar la grabación: ${error.message}",
+                null,
+            )
+        }
+    }
+
+    private fun stopVoiceRecording(result: MethodChannel.Result) {
+        val recorder = voiceRecorder
+        val file = voiceRecordingFile
+        if (recorder == null || file == null) {
+            result.error("VOICE_RECORDING_NOT_ACTIVE", "No hay una nota de voz grabándose.", null)
+            return
+        }
+        val duration = ((SystemClock.elapsedRealtime() - voiceRecordingStartedAt) / 1000L)
+            .toInt()
+            .coerceIn(1, 120)
+        try {
+            recorder.stop()
+        } catch (error: Exception) {
+            recorder.release()
+            voiceRecorder = null
+            voiceRecordingFile = null
+            result.error(
+                "VOICE_RECORDING_FAILED",
+                "No se pudo finalizar la grabación: ${error.message}",
+                null,
+            )
+            return
+        }
+        recorder.release()
+        voiceRecorder = null
+        voiceRecordingFile = null
+        result.success(
+            mapOf(
+                "path" to file.absolutePath,
+                "duration" to duration,
+            ),
+        )
+    }
+
+    private fun cancelVoiceRecording() {
+        try {
+            voiceRecorder?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            voiceRecorder?.release()
+        } catch (_: Exception) {
+        }
+        voiceRecorder = null
+        voiceRecordingFile?.delete()
+        voiceRecordingFile = null
+        voiceRecordingStartedAt = 0L
+    }
+
+    private fun playVoiceNote(path: String, result: MethodChannel.Result) {
+        stopVoiceNote()
+        try {
+            val player = MediaPlayer()
+            player.setOnCompletionListener { completed ->
+                completed.release()
+                voicePlayer = null
+                eventSink?.success(mapOf("type" to "voice_note_playback_done"))
+            }
+            player.setOnErrorListener { failedPlayer, _, _ ->
+                try {
+                    failedPlayer.stop()
+                } catch (_: Exception) {
+                }
+                failedPlayer.release()
+                voicePlayer = null
+                eventSink?.success(mapOf("type" to "voice_note_playback_done"))
+                true
+            }
+            player.setDataSource(path)
+            player.prepare()
+            player.start()
+            voicePlayer = player
+            result.success(true)
+        } catch (error: Exception) {
+            stopVoiceNote()
+            result.error(
+                "VOICE_PLAYBACK_FAILED",
+                "No se pudo reproducir la nota: ${error.message}",
+                null,
+            )
+        }
+    }
+
+    private fun stopVoiceNote() {
+        val player = voicePlayer
+        voicePlayer = null
+        if (player != null) {
+            try {
+                if (player.isPlaying) player.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                player.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun playPttConfirmation(result: MethodChannel.Result) {
+        val tone = try {
+            ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+        } catch (error: RuntimeException) {
+            result.error("PTT_TONE_FAILED", "No se pudo preparar el tono local: ${error.message}", null)
+            return
+        }
+        tone.startTone(ToneGenerator.TONE_PROP_ACK, 120)
+        handler.postDelayed(
+            {
+                tone.stopTone()
+                tone.release()
+                result.success(true)
+            },
+            140,
+        )
     }
 
     @SuppressLint("MissingPermission")
