@@ -10,7 +10,7 @@ if ! command -v flutter >/dev/null 2>&1; then
     "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" \
     --output "$archive"
   mkdir -p "$(dirname "$FLUTTER_ROOT")"
-  tar -xf "$archive" -C "$(dirname "$FLUTTER_ROOT")"
+  tar --no-same-owner -xf "$archive" -C "$(dirname "$FLUTTER_ROOT")"
   rm -f "$archive"
   export PATH="$FLUTTER_ROOT/bin:$PATH"
 fi
