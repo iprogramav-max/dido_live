@@ -4,61 +4,67 @@
 
 - Rama de trabajo remota: `feature/dido-live-master-voice-kiosk`.
 - Base confirmada: `respaldo/dido-live-ptt-integrado` en `8bc13e5d110e1ab1106af9720e46cac47f03a956`.
-- La rama feature fue creada desde esa referencia y, en la inspección actual, apunta al mismo commit base. `main` no se modificó.
-- No existe todavía un `IMPLEMENTACION_DIDO_LIVE.md` en la rama feature; este archivo inicia el registro de avance.
-- Se consultó el estado local proporcionado por el usuario: `C:/Proyectos/dido_live` está en `dido-live-vscode`, commit `88e0fea6ea956db33de30a38c8264f00984ea939`, con cambios locales sin guardar en `.gitignore` y archivos generados de Linux/macOS/Windows. **Ese árbol de trabajo no se tocó**.
-- El worktree separado `C:/Proyectos/dido_live_integracion` aparece en `integracion/dido-live-ptt`, commit `8bc13e5d110e1ab1106af9720e46cac47f03a956`, upstream reportado como `origin/respaldo/dido-live-ptt-integrado`. La rama feature se creó desde el respaldo remoto confirmado, no se cambió ni se fusionó la rama local.
+- Rama feature creada desde el respaldo. `main` y las ramas de respaldo permanecen intactas.
+- No se ejecutaron migraciones Supabase ni se cambiaron dependencias.
+- El worktree local compartido por el usuario contiene cambios de plugins generados. No se editaron ni limpiaron esos cambios.
 
 ## Fase 0 — protección e inventario
 
-### Revisado
+### Inventario
 
-- `pubspec.yaml`: Flutter/Dart, `flutter_webrtc`, Supabase, permisos, almacenamiento seguro y otras dependencias existentes. No se modificaron dependencias.
-- `lib/main.dart`: reúne estado de conexión WebRTC, pista local, señalización, PTT, UI/canales y ciclo de vida; la pantalla no debe seguir siendo propietaria final de la voz.
-- `android/app/src/main/AndroidManifest.xml`: incluye permiso de micrófono, notificaciones, servicios foreground y tipos `microphone|connectedDevice`.
-- `RemoteVoiceService.kt`: servicio foreground con notificación y acciones Hablar/Soltar/Desconectar; envía eventos a la Activity y no contiene la sesión WebRTC.
-- `MainActivity.kt` y `VolumePttKeyState.kt`: volumen arriba se procesa desde la Activity cuando recibe eventos; el umbral actual es 2500 ms. El código local `AudioRecord`/`AudioTrack` corresponde a calibración/intercom Bluetooth y queda fuera de alcance.
-- `test/widget_test.dart`: hay pruebas Flutter para políticas existentes, interfaz y rutas locales.
-- `android/app/src/test/kotlin/com/didolive/dido_live/LocalWalkieAudioTest.kt`: existen pruebas unitarias Android para audio local. No deben ampliarse de modo que modifiquen el intercom local.
-- Migraciones existentes: se inventarió la presencia de migraciones de chat/voz, privacidad y notas de voz. No se ejecutó ni modificó ninguna.
-- `ios/Runner/Info.plist`: permiso de micrófono configurado; no se encontró evidencia en los archivos revisados de integración nativa PushToTalk.
+- `pubspec.yaml`: Flutter/Dart, `flutter_webrtc`, Supabase, permisos y almacenamiento seguro; no se cambiaron versiones ni dependencias.
+- `lib/main.dart`: contiene estado de conexión WebRTC, pista local, señalización, PTT, selección de canales y ciclo de vida de pantalla.
+- `android/app/src/main/AndroidManifest.xml`: manifiesta permiso de micrófono, notificaciones y foreground service con tipos `microphone|connectedDevice`.
+- `RemoteVoiceService.kt`: notificación persistente y acciones PTT/desconexión; los eventos se envían a la Activity. El servicio no es propietario de la sesión WebRTC.
+- `MainActivity.kt` y `VolumePttKeyState.kt`: interceptan volumen arriba cuando la Activity recibe eventos; el umbral previo es 2500 ms. El código local `AudioRecord`/`AudioTrack` de intercom/calibración está expresamente fuera de alcance.
+- Pruebas existentes: `test/widget_test.dart` y `android/app/src/test/kotlin/com/didolive/dido_live/LocalWalkieAudioTest.kt`.
+- Existen migraciones de chat/voz y notas; se revisó el archivo de notas de voz, pero no se ejecutó ni alteró ninguna migración.
+- iOS incluye descripción de permiso de micrófono; no se encontró integración PushToTalk nativa en los archivos revisados.
 
-### Pruebas y limitaciones de este inventario
+### Línea base ejecutada por el usuario
 
-- No se ejecutaron `flutter analyze`, `flutter test`, Gradle, APK debug ni pruebas físicas: esta interfaz no tiene una terminal conectada al worktree local y no se debe confundir la inspección del contenido remoto con una ejecución local.
-- La copia local principal tiene cambios sin guardar, por lo que no se debe cambiar de rama ni trabajar sobre ese directorio.
-- El estado del worktree de integración y su limpieza completa no se pudo consultar directamente con Git desde esta interfaz; solo se recibió la salida de `git worktree list`/`git status` del usuario. La rama feature remota fue creada directamente desde el respaldo verificado.
+En `C:\Proyectos\dido_live_integracion`, el usuario informó que estaba en `feature/dido-live-master-voice-kiosk` con HEAD `d7637df778168de1f8dc1044e609fd0ee322a431` y remote `https://github.com/iprogramav-max/dido_live.git`.
 
-### Resultado / bloqueo antes de Fase 1
+Resultados reportados:
 
-Inventario remoto inicial completado sin tocar `main`, los respaldos, migraciones o código del intercom Bluetooth local. La Fase 0 **no puede declararse completamente validada** hasta ejecutar la línea base de análisis y pruebas en un checkout limpio de la rama feature y recuperar evidencia de build. No se inicia una refactorización de voz sin esa línea base, porque no es posible separar regresiones preexistentes de regresiones nuevas.
+- `flutter analyze`: **sin issues**.
+- `flutter test`: **00:09 +9, todas las pruebas pasaron**.
+- `flutter build apk --debug`: **APK generado correctamente** en `build\app\outputs\flutter-apk\app-debug.apk`.
+- Avisos no bloqueantes: 34 dependencias tienen versiones más recientes fuera de las restricciones existentes; Flutter avisó sobre plugins que aplican Kotlin Gradle Plugin. No se actualizaron dependencias.
+- Después de la compilación, Git reportó cambios en registrantes/plugins generados de Linux/macOS/Windows. Se preservan; no forman parte del cambio funcional ni deben descartarse automáticamente.
+
+### Resultado
+
+Fase 0 validada como línea base de compilación y pruebas por los resultados proporcionados. El trabajo de Fase 1 se limita inicialmente al núcleo de estado y seguridad PTT independiente, antes de migrar la propiedad completa de WebRTC desde la pantalla.
 
 ## Fase 1 — Voice Manager y seguridad
 
-**Estado: pendiente de inicio.** No se ha añadido todavía código de Voice Manager ni se han cambiado conexiones, pistas o el umbral PTT.
+### Slice 1 implementado
 
-Primer alcance previsto tras completar las validaciones de Fase 0:
+- `lib/voice/voice_manager.dart`: coordinador de estado para canal seleccionado, conexión, modo de recepción, disponibilidad de recepción, modo intercom local, primer plano y PTT. Incluye guardas de inicio, liberación idempotente y watchdog de duración máxima.
+- `lib/voice/ptt_input.dart`: interfaz modular para las fuentes touch, tecla Android, notificación y futuro accesorio externo. No implementa accesorio.
+- `test/voice/voice_manager_test.dart`: pruebas de precondiciones, inicio repetido, liberación, cambio de canal, intercom, background, timeout y dispose.
 
-1. Crear un núcleo de estado independiente de Flutter UI para estados de canal, conexión, recepción, privacidad y transmisión.
-2. Crear una interfaz modular para fuentes PTT, preservando el toque actual y el puente Android existente.
-3. Implementar transiciones idempotentes, token de pulsación, liberación automática y timeout comprobable.
-4. Cambiar el umbral de volumen a 2200 ms solo junto con sus pruebas y verificación de comportamiento normal de volumen.
-5. Integrar gradualmente el estado con la pantalla, sin mover o cerrar WebRTC hasta trazar todos los flujos de canal, notas de voz, chat y limpieza.
-6. Mantener el intercom Bluetooth local sin cambios.
+**Límite deliberado:** este primer slice no se conecta aún a la UI o a `RTCPeerConnection`. El estado WebRTC permanece temporalmente en `WalkieTalkieScreen`; mover su propiedad sin el archivo de trabajo completo y sin preservar las ediciones locales sería inseguro. El siguiente slice debe integrar el manager con una capa transportadora y pruebas de regresión, y debe cambiar el timeout nativo de volumen a 2200 ms junto con pruebas Kotlin. No afirmar todavía que UI, WebRTC o tecla Android ya están controlados por el manager.
+
+### Validaciones
+
+Los tests añadidos aún requieren ejecución local; no se modifica `pubspec.yaml` ni se solicita `pub get` como cambio de dependencias. Repetir `flutter analyze`, `flutter test`, `flutter build apk --debug` y Gradle unit tests en la rama feature. Comparar `git status` antes/después para no incluir los archivos generados Linux/macOS/Windows del usuario.
 
 ## Fases posteriores
 
-- Fase 2: privacidad y mensajes de voz canónicos; inspeccionar backend y políticas primero. No migrar sin aprobación separada.
-- Fase 3: segundo plano y notificaciones conforme a capacidades y permisos Android.
+- Fase 1 — integración restante: migrar de forma incremental posesión de transporte WebRTC, selección de canal, fuentes PTT, ciclo de vida e interrupciones. Mantener el intercom Bluetooth local sin cambios.
+- Fase 2: privacidad y mensajes de voz canónicos; inspeccionar tablas, buckets y RLS antes de cualquier propuesta de esquema. No migrar sin autorización separada.
+- Fase 3: segundo plano y notificaciones conforme a permisos y restricciones Android.
 - Fase 4: perfiles personal/dedicado/tableta y diagnóstico real de capacidades.
-- Fase 5: Dido Kiosk/DPC separado del motor de voz; prueba solo en equipo dedicado de laboratorio.
-- Fase 6: métricas de audio antes de cualquier ajuste DSP.
-- Fase 7: evaluar PushToTalk nativo para iPadOS por separado.
+- Fase 5: Dido Kiosk/DPC separado del motor de voz, solo en equipo de laboratorio debidamente aprovisionado.
+- Fase 6: mediciones de volumen antes de cambiar DSP.
+- Fase 7: evaluar PushToTalk nativo de iPadOS por separado.
 
 ## Reglas de publicación
 
 - Trabajar únicamente en `feature/dido-live-master-voice-kiosk`.
-- Publicar únicamente a esa rama y nunca a `main`.
+- Publicar únicamente a esa rama, nunca a `main`.
 - No eliminar ni sobrescribir respaldos.
-- Commits de implementación por fase, después de las pruebas disponibles y con resultados documentados.
+- Hacer commits por slices/fases tras las pruebas disponibles y documentar resultados.
 - Detener cualquier trabajo que requiera migraciones, cambios de credenciales/políticas o alteraciones del intercom Bluetooth local hasta autorización específica.
