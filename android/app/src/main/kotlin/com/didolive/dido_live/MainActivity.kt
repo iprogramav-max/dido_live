@@ -50,7 +50,7 @@ class MainActivity : FlutterFragmentActivity() {
         private const val SAMPLE_RATE = 16000
         private const val MAX_RECORD_MS = 30000L
         private const val CALIBRATION_RECORD_MS = 2500L
-        private const val VOLUME_PTT_HOLD_MS = 2500L
+        private const val VOLUME_PTT_HOLD_MS = 2200L
     }
 
     private open class AudioRouteException(
