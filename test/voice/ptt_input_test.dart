@@ -16,7 +16,10 @@ void main() {
       router = PttInputRouter(manager);
     });
 
-    tearDown(() => manager.dispose());
+    tearDown(() {
+      router.dispose();
+      manager.dispose();
+    });
 
     test('routes a press and matching release through the shared manager', () {
       expect(router.press(PttInputSource.touch), isNull);
@@ -42,7 +45,10 @@ void main() {
 
     test('does not claim source if manager refuses PTT', () {
       manager.setConnectionState(VoiceConnectionState.disconnected);
-      expect(router.press(PttInputSource.notification), PttStartRejection.notConnected);
+      expect(
+        router.press(PttInputSource.notification),
+        PttStartRejection.notConnected,
+      );
       expect(router.activeSource, isNull);
       expect(microphoneChanges, isEmpty);
     });
@@ -54,6 +60,41 @@ void main() {
       expect(router.activeSource, isNull);
       expect(manager.state.isTransmitting, isFalse);
       expect(microphoneChanges, <bool>[true, false]);
+    });
+
+    test('watchdog expiry clears the input owner for the next deliberate press', () async {
+      router.dispose();
+      manager.dispose();
+      microphoneChanges = <bool>[];
+      manager = VoiceManager(
+        setMicrophoneEnabled: microphoneChanges.add,
+        maxTransmitDuration: const Duration(milliseconds: 20),
+      );
+      manager.setSelectedChannel('channel-1');
+      manager.setConnectionState(VoiceConnectionState.connected);
+      router = PttInputRouter(manager);
+
+      expect(router.press(PttInputSource.touch), isNull);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(manager.state.isTransmitting, isFalse);
+      expect(router.activeSource, isNull);
+      expect(router.press(PttInputSource.androidVolumeUp), isNull);
+      expect(manager.state.isTransmitting, isTrue);
+      router.releaseAll();
+      expect(microphoneChanges, <bool>[true, false, true, false]);
+    });
+
+    test('background invalidation clears owner and requires a fresh press', () {
+      expect(router.press(PttInputSource.touch), isNull);
+      manager.setAppInForeground(false);
+      expect(manager.state.isTransmitting, isFalse);
+      expect(router.activeSource, isNull);
+
+      manager.setAppInForeground(true);
+      expect(router.press(PttInputSource.touch), isNull);
+      router.releaseAll();
+      expect(microphoneChanges, <bool>[true, false, true, false]);
     });
   });
 }
