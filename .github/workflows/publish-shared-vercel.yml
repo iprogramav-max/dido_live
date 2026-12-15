@@ -34,39 +34,18 @@ jobs:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in \
-            VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID \
-            ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD \
-            ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+          for name in VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID; do
             if [ -z "${!name}" ]; then
               echo "::error::Falta configurar el secreto de Actions: $name"
               exit 1
             fi
           done
 
-      - name: Prepare Android signing key
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      - name: Build Android test APK (debug)
         run: |
-          set -euo pipefail
-          key_path="$RUNNER_TEMP/dido-live-testing.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$key_path"
-          test -s "$key_path"
-          echo "ANDROID_KEYSTORE_PATH=$key_path" >> "$GITHUB_ENV"
-
-      - name: Build signed Android APK
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          flutter build apk --release --split-per-abi --target-platform android-arm64 \
+          flutter build apk --debug --split-per-abi --target-platform android-arm64 \
             --build-number "$((1000000 + GITHUB_RUN_NUMBER))"
 
       - name: Build Flutter Web
@@ -75,7 +54,7 @@ jobs:
       - name: Add Android downloads to the web deployment
         run: |
           set -euo pipefail
-          install -D build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+          install -D build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk \
             build/web/install/dido-live-arm64.apk
 
       - name: Prepare Vercel static deployment
