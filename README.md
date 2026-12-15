@@ -1,17 +1,5 @@
-# dido_live
+# Dido Live — rama de desarrollo maestro
 
-A new Flutter project.
+Esta rama desarrolla de forma incremental Voice Manager, PTT, privacidad de recepción, perfiles de dispositivo y evaluación de Dido Kiosk. No representa una versión de producción y no debe fusionarse con `main` sin autorización.
 
-## Getting Started
-
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Estado, fases, pruebas y límites: [`IMPLEMENTACION_DIDO_LIVE.md`](IMPLEMENTACION_DIDO_LIVE.md).
