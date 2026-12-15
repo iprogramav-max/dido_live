@@ -2,6 +2,7 @@
 package com.didolive.dido_live
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
@@ -15,6 +16,8 @@ import kotlin.math.sqrt
  * a la ruta de reproducción.
  *
  * Bandas centrales: 80, 250, 1000, 4000 y 10000 Hz.
+ * Con SAMPLE_RATE de 16000 Hz, la banda de 10000 Hz se deriva
+ * como identidad porque excede Nyquist (8000 Hz).
  */
 class FiveBandEqualizer(
     sampleRate: Int = 48000,
@@ -123,8 +126,12 @@ private fun updateFilter(index: Int) {
         gainDb: Float,
         q: Float
     ): Coefficients {
-        val nyquistLimit = rate * 0.45
-        val f = frequency.toDouble().coerceIn(10.0, nyquistLimit)
+        val nyquist = rate / 2.0
+        if (frequency.toDouble() >= nyquist) {
+            return Coefficients(1.0, 0.0, 0.0, 0.0, 0.0)
+        }
+
+        val f = frequency.toDouble().coerceIn(10.0, nyquist)
         val omega = 2.0 * PI * f / rate
         val alpha = sin(omega) / (2.0 * q)
         val amplitude = 10.0.pow(gainDb / 40.0)
@@ -155,22 +162,32 @@ private fun updateFilter(index: Int) {
 
         val output = input.copyOf()
 
-       for (channel in 0 until channelCount) {
-    for (sampleIndex in channel until output.size step channelCount) {
-        var sample = output[sampleIndex].toDouble()
+        for (channel in 0 until channelCount) {
+            for (sampleIndex in channel until output.size step channelCount) {
+                var sample = output[sampleIndex].toDouble()
 
-        for (band in 0..4) {
-            sample = filters[channel][band].process(
-                sample,
-                coefficients[band]
-            )
+                for (band in 0..4) {
+                    sample = filters[channel][band].process(
+                        sample,
+                        coefficients[band]
+                    )
+                }
+
+                val safeSample = if (sample.isFinite()) sample else 0.0
+                output[sampleIndex] = safeSample.toFloat()
+            }
         }
 
-        output[sampleIndex] = sample
-            .coerceIn(-0.98, 0.98)
-            .toFloat()
-    }
-}
+        var peak = 0f
+        for (sample in output) {
+            peak = maxOf(peak, abs(sample))
+        }
+        if (peak > 0.98f) {
+            val scale = 0.98f / peak
+            for (i in output.indices) {
+                output[i] = (output[i] * scale).coerceIn(-0.98f, 0.98f)
+            }
+        }
 
         return output
     }

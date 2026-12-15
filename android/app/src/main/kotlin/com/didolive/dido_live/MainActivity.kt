@@ -107,6 +107,8 @@ class MainActivity : FlutterFragmentActivity() {
     private val activeTones = mutableSetOf<ToneGenerator>()
     private val captureTimeout = Runnable { finishCapture(play = true, timedOut = true) }
     private var lastCommandAt = 0L
+    @Volatile private var equalizerEnabled = false
+    private val playbackEqualizer = FiveBandEqualizer(SAMPLE_RATE, 2)
 
     private val remoteVoiceReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -255,6 +257,45 @@ class MainActivity : FlutterFragmentActivity() {
                         stopWalkie()
                         resetAudioRouting()
                         result.success(true)
+                    }
+                    "setEqualizerEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled")
+                        if (enabled == null) {
+                            result.error("INVALID_EQUALIZER_STATE", "Se requiere enabled=true o enabled=false.", null)
+                        } else {
+                            equalizerEnabled = enabled
+                            playbackEqualizer.reset()
+                            result.success(true)
+                        }
+                    }
+                    "setEqualizerBandGain" -> {
+                        val index = call.argument<Int>("index")
+                        val gainDb = call.argument<Double>("gainDb")?.toFloat()
+                        if (index == null || index !in 0..4 || gainDb == null || !gainDb.isFinite()) {
+                            result.error("INVALID_EQUALIZER_GAIN", "Se requiere una banda 0-4 y una ganancia finita.", null)
+                        } else {
+                            playbackEqualizer.setBandGain(index, gainDb)
+                            result.success(true)
+                        }
+                    }
+                    "setEqualizerBandQ" -> {
+                        val index = call.argument<Int>("index")
+                        val q = call.argument<Double>("q")?.toFloat()
+                        if (index == null || index !in 0..4 || q == null || !q.isFinite() || q <= 0f) {
+                            result.error("INVALID_EQUALIZER_Q", "Se requiere una banda 0-4 y un Q válido.", null)
+                        } else {
+                            playbackEqualizer.setBandQ(index, q)
+                            result.success(true)
+                        }
+                    }
+                    "getEqualizerState" -> {
+                        result.success(
+                            mapOf(
+                                "enabled" to equalizerEnabled,
+                                "frequencies" to playbackEqualizer.getFrequencies().toList(),
+                                "gainsDb" to playbackEqualizer.getBandGains().toList(),
+                            ),
+                        )
                     }
                     "startRemoteVoice" -> {
                         try {
@@ -900,7 +941,7 @@ class MainActivity : FlutterFragmentActivity() {
             val pcm = recording.toByteArray()
             if (pcm.isEmpty()) throw AudioRouteException("No se capturó audio para calibrar.")
             playbackActive = true
-            val effectiveOutput = playPcmStereo(pcm, output.id, side)
+            val effectiveOutput = playPcmStereo(pcm, output.id, side, applyEqualizer = false)
             handler.post {
                 eventSink?.success(
                     mapOf(
@@ -1273,6 +1314,7 @@ class MainActivity : FlutterFragmentActivity() {
                         bytes,
                         outputId,
                         if (outputId == leftOutputIdForRightSpeaker) "L" else "R",
+                        applyEqualizer = true,
                     )
                     handler.post {
                         playbackActive = false
@@ -1322,12 +1364,18 @@ class MainActivity : FlutterFragmentActivity() {
         monoPcm: ByteArray,
         outputId: Int,
         side: String,
+        applyEqualizer: Boolean,
     ): Map<String, Any> {
         val device = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 .firstOrNull { it.id == outputId && isBluetooth(it) }
         } else null) ?: throw IllegalStateException("La salida Bluetooth seleccionada ya no está disponible.")
-        val stereo = LocalWalkieAudio.panMonoPcm(monoPcm, side)
+        val pannedStereo = LocalWalkieAudio.panMonoPcm(monoPcm, side)
+        val stereo = if (applyEqualizer && equalizerEnabled) {
+            processStereoPcm(pannedStereo)
+        } else {
+            pannedStereo
+        }
         val minBytes = AudioTrack.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_STEREO,
@@ -1417,6 +1465,32 @@ class MainActivity : FlutterFragmentActivity() {
             playbackTrack = null
             track.release()
         }
+    }
+
+    private fun processStereoPcm(pcm16Le: ByteArray): ByteArray {
+        require(pcm16Le.size % 4 == 0) { "Stereo PCM16 data must contain whole frames" }
+
+        val samples = FloatArray(pcm16Le.size / 2)
+        for (i in samples.indices) {
+            val byteIndex = i * 2
+            val unsigned = (pcm16Le[byteIndex].toInt() and 0xff) or
+                ((pcm16Le[byteIndex + 1].toInt() and 0xff) shl 8)
+            val signed = if (unsigned >= 0x8000) unsigned - 0x10000 else unsigned
+            samples[i] = signed / 32768f
+        }
+
+        val processed = playbackEqualizer.process(samples)
+        val output = ByteArray(pcm16Le.size)
+        for (i in processed.indices) {
+            val signed = (processed[i].coerceIn(-1f, 1f) * 32768f)
+                .toInt()
+                .coerceIn(-32768, 32767)
+                .toShort()
+            val byteIndex = i * 2
+            output[byteIndex] = (signed.toInt() and 0xff).toByte()
+            output[byteIndex + 1] = ((signed.toInt() ushr 8) and 0xff).toByte()
+        }
+        return output
     }
 
     private fun stopWalkie() {
