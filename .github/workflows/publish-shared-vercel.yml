@@ -48,20 +48,49 @@ jobs:
           flutter build apk --debug --split-per-abi --target-platform android-arm64 \
             --build-number "$((1000000 + GITHUB_RUN_NUMBER))"
 
+      - name: Upload Android test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dido-live-android-debug-apk
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Build Flutter Web
         run: bash scripts/vercel-build.sh
 
-      - name: Add Android downloads to the web deployment
+      - name: Point Android install page to GitHub Actions
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          install -D build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk \
-            build/web/install/dido-live-arm64.apk
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          page = Path("build/web/install/index.html")
+          html = page.read_text()
+          old = '<li><a href="dido-live-arm64.apk" download>Descargar APK para Android ARM64</a></li>'
+          new = (
+              f'<li><a href="https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
+              '/actions/workflows/publish-shared-vercel.yml">'
+              'Descargar APK debug desde el artefacto de GitHub Actions</a> '
+              '(artefacto: dido-live-android-debug-apk)</li>'
+          )
+          if old not in html:
+              raise SystemExit("No se encontró el enlace esperado en la página de instalación")
+          page.write_text(html.replace(old, new, 1))
+          PY
 
       - name: Prepare Vercel static deployment
         run: |
           set -euo pipefail
           mkdir -p .vercel/output/static
           cp -R build/web/. .vercel/output/static/
+          if find .vercel/output/static -type f -iname '*.apk' -print -quit | grep -q .; then
+            echo "::error::El directorio de Vercel no debe contener APKs."
+            exit 1
+          fi
           cat > .vercel/output/config.json <<'EOF'
           {
             "version": 3,
